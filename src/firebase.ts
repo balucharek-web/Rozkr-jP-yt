@@ -1,0 +1,590 @@
+import { initializeApp } from 'firebase/app';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut as firebaseSignOut,
+  type User,
+} from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocFromServer,
+  getDocs,
+  getFirestore,
+  limit,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  type Timestamp,
+} from 'firebase/firestore';
+import firebaseConfig from '../firebase-applet-config.json';
+
+export const BOOTSTRAPPED_ADMIN_EMAIL = 'baluch.arek@gmail.com';
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId: string | undefined;
+    email: string | null | undefined;
+    emailVerified: boolean | undefined;
+    isAnonymous: boolean | undefined;
+    tenantId: string | null | undefined;
+    providerInfo: {
+      providerId: string;
+      displayName: string | null;
+      email: string | null;
+      photoUrl: string | null;
+    }[];
+  };
+}
+
+const app = initializeApp(firebaseConfig);
+export const auth = getAuth(app);
+export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): never {
+  const user = auth.currentUser;
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: user?.uid,
+      email: user?.email,
+      emailVerified: user?.emailVerified,
+      isAnonymous: user?.isAnonymous,
+      tenantId: user?.tenantId,
+      providerInfo:
+        user?.providerData.map((provider) => ({
+          providerId: provider.providerId,
+          displayName: provider.displayName,
+          email: provider.email,
+          photoUrl: provider.photoURL,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+async function testConnection(): Promise<void> {
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration (client appears offline).');
+    }
+  }
+}
+
+void testConnection();
+
+export interface CutlistFirebaseUser {
+  uid: string;
+  email: string;
+  displayName: string;
+  emailVerified: boolean;
+  isAdmin: boolean;
+  allowed: boolean;
+}
+
+export interface AllowedUserRecord {
+  id: string;
+  email: string;
+  note: string;
+  active: boolean;
+  addedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RawProjectInput {
+  id?: string;
+  name?: string;
+  activeMaterialId?: string;
+  materials?: Record<string, unknown>[];
+  updatedAt?: string;
+  createdAt?: string;
+}
+
+function normalizeEmail(raw: string): string {
+  return String(raw || '').trim().toLowerCase();
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const encoded = new TextEncoder().encode(normalizeEmail(text));
+  const buf = await crypto.subtle.digest('SHA-256', encoded);
+  return Array.from(new Uint8Array(buf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function sanitizeDocId(raw: string | undefined, prefix: string): string {
+  const cleaned = String(raw || '')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 120);
+  if (cleaned.length >= 1) return cleaned;
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function toIsoString(val: unknown): string {
+  if (!val) return '';
+  if (typeof val === 'string') return val;
+  if (typeof val === 'object' && val !== null && 'toDate' in val && typeof (val as Timestamp).toDate === 'function') {
+    return (val as Timestamp).toDate().toISOString();
+  }
+  return '';
+}
+
+function sanitizeValueForFirestore(value: unknown, depth = 0): unknown {
+  if (depth > 10) return null;
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'boolean' || typeof value === 'string') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  if (Array.isArray(value)) {
+    const result: unknown[] = [];
+    for (let i = 0; i < value.length; i++) {
+      const cleaned = sanitizeValueForFirestore(value[i], depth + 1);
+      if (cleaned !== undefined) result.push(cleaned);
+    }
+    return result;
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
+      out[k] = sanitizeValueForFirestore(v, depth + 1);
+    }
+    return out;
+  }
+  return null;
+}
+
+function sanitizeMaterialsForCloud(rawMaterials: Record<string, unknown>[] | undefined): {
+  materials: Record<string, unknown>[];
+  itemCount: number;
+} {
+  const source = Array.isArray(rawMaterials) && rawMaterials.length > 0 ? rawMaterials.slice(0, 20) : [];
+  let itemCount = 0;
+
+  const stripAndClone = (stripHeavySheets: boolean): Record<string, unknown>[] =>
+    source.map((mat, idx) => {
+      const rawState = (mat.state && typeof mat.state === 'object' ? mat.state : {}) as Record<string, unknown>;
+      const itemGroups = Array.isArray(rawState.itemGroups) ? rawState.itemGroups : [];
+      if (!stripHeavySheets) {
+        itemCount += itemGroups.reduce((acc, g) => {
+          const qty = Number((g as Record<string, unknown>)?.qty);
+          return acc + (Number.isFinite(qty) && qty > 0 ? Math.round(qty) : 1);
+        }, 0);
+      }
+      const slimState: Record<string, unknown> = {
+        kerf: Number.isFinite(Number(rawState.kerf)) ? Number(rawState.kerf) : 3,
+        sheetTrim: Number.isFinite(Number(rawState.sheetTrim)) ? Number(rawState.sheetTrim) : 0,
+        sheetGrainEnabled: Boolean(rawState.sheetGrainEnabled),
+        sheetGrainDirection: rawState.sheetGrainDirection === 'vertical' ? 'vertical' : 'horizontal',
+        optimizationMode: String(rawState.optimizationMode || 'auto'),
+        optimizationTarget: String(rawState.optimizationTarget || 'production'),
+        availableSheets: sanitizeValueForFirestore(Array.isArray(rawState.availableSheets) ? rawState.availableSheets : []) as unknown[],
+        itemGroups: sanitizeValueForFirestore(itemGroups) as unknown[],
+        items: stripHeavySheets ? [] : (sanitizeValueForFirestore(Array.isArray(rawState.items) ? rawState.items : []) as unknown[]),
+        sheets: stripHeavySheets ? [] : (sanitizeValueForFirestore(Array.isArray(rawState.sheets) ? rawState.sheets : []) as unknown[]),
+        skipped: Number.isFinite(Number(rawState.skipped)) ? Number(rawState.skipped) : 0,
+        edgeThicknessMm: Number.isFinite(Number(rawState.edgeThicknessMm)) ? Number(rawState.edgeThicknessMm) : 0,
+        trimPerEdge: sanitizeValueForFirestore(rawState.trimPerEdge || { l: 0, r: 0, t: 0, b: 0 }),
+      };
+      return {
+        id: sanitizeDocId(typeof mat.id === 'string' ? mat.id : undefined, `mat_${idx}`),
+        name: String(mat.name || `Materiał ${idx + 1}`).slice(0, 120),
+        thicknessMm: Number.isFinite(Number(mat.thicknessMm)) ? Number(mat.thicknessMm) : 18,
+        costs: sanitizeValueForFirestore(mat.costs || {}),
+        state: slimState,
+      };
+    });
+
+  let candidate = stripAndClone(false);
+  let byteEstimate = 0;
+  try {
+    byteEstimate = new Blob([JSON.stringify(candidate)]).size;
+  } catch {
+    byteEstimate = 0;
+  }
+  if (byteEstimate > 450_000) {
+    candidate = stripAndClone(true);
+  }
+  return { materials: candidate, itemCount: Math.min(100000, Math.max(0, itemCount)) };
+}
+
+async function resolveIsAdmin(user: User | null): Promise<boolean> {
+  if (!user || !user.emailVerified) return false;
+  if (normalizeEmail(user.email || '') === BOOTSTRAPPED_ADMIN_EMAIL) return true;
+  try {
+    const snap = await getDoc(doc(db, 'admins', user.uid));
+    return snap.exists();
+  } catch {
+    return false;
+  }
+}
+
+async function resolveIsAllowed(user: User | null, isAdmin: boolean): Promise<boolean> {
+  if (!user || !user.emailVerified || !user.email) return false;
+  if (isAdmin) return true;
+  try {
+    const hash = await sha256Hex(user.email);
+    const snap = await getDoc(doc(db, 'allowedUsers', hash));
+    return snap.exists() && snap.data().active === true;
+  } catch {
+    return false;
+  }
+}
+
+let cachedUserInfo: CutlistFirebaseUser | null = null;
+const authListeners = new Set<(user: CutlistFirebaseUser | null) => void>();
+let initialAuthResolved = false;
+
+async function ensureUserDocs(user: User): Promise<void> {
+  if (!user.emailVerified || !user.email) return;
+  const userRef = doc(db, 'users', user.uid);
+  try {
+    const userSnap = await getDoc(userRef);
+    if (!userSnap.exists()) {
+      await setDoc(userRef, {
+        ownerId: user.uid,
+        displayName: String(user.displayName || '').slice(0, 120),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}`);
+  }
+
+  const infoRef = doc(db, 'users', user.uid, 'private', 'info');
+  try {
+    const infoSnap = await getDoc(infoRef);
+    if (!infoSnap.exists()) {
+      await setDoc(infoRef, {
+        ownerId: user.uid,
+        email: normalizeEmail(user.email),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}/private/info`);
+  }
+}
+
+async function buildUserInfo(user: User | null): Promise<CutlistFirebaseUser | null> {
+  if (!user) return null;
+  const isAdmin = await resolveIsAdmin(user);
+  const allowed = await resolveIsAllowed(user, isAdmin);
+  return {
+    uid: user.uid,
+    email: normalizeEmail(user.email || ''),
+    displayName: user.displayName || '',
+    emailVerified: user.emailVerified,
+    isAdmin,
+    allowed,
+  };
+}
+
+function notifyAuthListeners(user: CutlistFirebaseUser | null): void {
+  authListeners.forEach((cb) => {
+    try {
+      cb(user);
+    } catch (err) {
+      console.warn('[firebase] Błąd listenera autoryzacji:', err);
+    }
+  });
+}
+
+onAuthStateChanged(auth, async (fbUser) => {
+  if (fbUser && fbUser.emailVerified) {
+    try {
+      await ensureUserDocs(fbUser);
+    } catch (err) {
+      console.warn('[firebase] Nie udało się zsynchronizować profilu użytkownika:', err);
+    }
+  }
+  cachedUserInfo = await buildUserInfo(fbUser);
+  initialAuthResolved = true;
+  notifyAuthListeners(cachedUserInfo);
+});
+
+export const cutlistFirebaseBridge = {
+  projectId: firebaseConfig.projectId,
+  databaseId: firebaseConfig.firestoreDatabaseId,
+  isReady(): boolean {
+    return initialAuthResolved;
+  },
+  getCurrentUser(): CutlistFirebaseUser | null {
+    return cachedUserInfo;
+  },
+  async getIdToken(forceRefresh = false): Promise<string> {
+    const fbUser = auth.currentUser;
+    if (!fbUser) return '';
+    return fbUser.getIdToken(forceRefresh);
+  },
+  async refreshCurrentUser(): Promise<CutlistFirebaseUser | null> {
+    cachedUserInfo = await buildUserInfo(auth.currentUser);
+    notifyAuthListeners(cachedUserInfo);
+    return cachedUserInfo;
+  },
+  onAuthChange(cb: (user: CutlistFirebaseUser | null) => void): () => void {
+    authListeners.add(cb);
+    if (initialAuthResolved) {
+      try {
+        cb(cachedUserInfo);
+      } catch (err) {
+        console.warn('[firebase] Błąd listenera autoryzacji:', err);
+      }
+    }
+    return () => {
+      authListeners.delete(cb);
+    };
+  },
+  async signInWithGoogle(): Promise<CutlistFirebaseUser> {
+    const result = await signInWithPopup(auth, googleProvider);
+    if (result.user.emailVerified) {
+      await ensureUserDocs(result.user);
+    }
+    cachedUserInfo = await buildUserInfo(result.user);
+    notifyAuthListeners(cachedUserInfo);
+    if (!cachedUserInfo) throw new Error('Logowanie nie powiodło się.');
+    return cachedUserInfo;
+  },
+  async signOut(): Promise<void> {
+    await firebaseSignOut(auth);
+    cachedUserInfo = null;
+    notifyAuthListeners(null);
+  },
+  // ── Biała lista użytkowników (panel administratora) ──────────────────────
+  async listAllowedUsers(): Promise<AllowedUserRecord[]> {
+    const fbUser = auth.currentUser;
+    if (!fbUser || !(await resolveIsAdmin(fbUser))) {
+      throw new Error('Brak uprawnień administratora.');
+    }
+    const path = 'allowedUsers';
+    try {
+      const q = query(collection(db, 'allowedUsers'), limit(200));
+      const snap = await getDocs(q);
+      const rows: AllowedUserRecord[] = snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          email: String(data.email || ''),
+          note: String(data.note || ''),
+          active: data.active === true,
+          addedBy: String(data.addedBy || ''),
+          createdAt: toIsoString(data.createdAt),
+          updatedAt: toIsoString(data.updatedAt),
+        };
+      });
+      rows.sort((a, b) => a.email.localeCompare(b.email, 'pl'));
+      return rows;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, path);
+    }
+  },
+  async upsertAllowedUser(input: { email: string; note?: string; active?: boolean }): Promise<string> {
+    const fbUser = auth.currentUser;
+    if (!fbUser || !(await resolveIsAdmin(fbUser))) {
+      throw new Error('Brak uprawnień administratora.');
+    }
+    const email = normalizeEmail(input.email);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      throw new Error('Podaj poprawny adres e-mail.');
+    }
+    const note = String(input.note || '').trim().slice(0, 120);
+    const active = input.active !== false;
+    const id = await sha256Hex(email);
+    const ref = doc(db, 'allowedUsers', id);
+    const path = `allowedUsers/${id}`;
+    try {
+      const existing = await getDoc(ref);
+      if (existing.exists()) {
+        await updateDoc(ref, {
+          note,
+          active,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(ref, {
+          email,
+          note,
+          active,
+          addedBy: fbUser.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      return id;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, path);
+    }
+  },
+  async deleteAllowedUser(idOrEmail: string): Promise<void> {
+    const fbUser = auth.currentUser;
+    if (!fbUser || !(await resolveIsAdmin(fbUser))) {
+      throw new Error('Brak uprawnień administratora.');
+    }
+    const id = idOrEmail.includes('@') ? await sha256Hex(idOrEmail) : sanitizeDocId(idOrEmail, 'u');
+    const path = `allowedUsers/${id}`;
+    try {
+      await deleteDoc(doc(db, 'allowedUsers', id));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  },
+  // ── Projekty użytkownika w chmurze Firestore ─────────────────────────────
+  async listProjects(): Promise<Record<string, unknown>[]> {
+    const fbUser = auth.currentUser;
+    if (!fbUser || !fbUser.emailVerified) return [];
+    const path = 'projects';
+    try {
+      const q = query(collection(db, 'projects'), where('ownerId', '==', fbUser.uid), limit(50));
+      const snap = await getDocs(q);
+      const list = snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          name: String(data.name || 'Projekt'),
+          activeMaterialId: String(data.activeMaterialId || ''),
+          materials: Array.isArray(data.materials) ? data.materials : [],
+          itemCount: Number(data.itemCount) || 0,
+          materialCount: Number(data.materialCount) || 1,
+          createdAt: toIsoString(data.createdAt) || new Date().toISOString(),
+          updatedAt: toIsoString(data.updatedAt) || new Date().toISOString(),
+          source: 'cloud',
+        };
+      });
+      list.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+      return list;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, path);
+    }
+  },
+  async saveProject(rawProject: RawProjectInput): Promise<string> {
+    const fbUser = auth.currentUser;
+    if (!fbUser || !fbUser.emailVerified) throw new Error('Zaloguj się przez Google, aby zapisać projekt w chmurze.');
+    const projectId = sanitizeDocId(rawProject.id, 'proj');
+    const { materials, itemCount } = sanitizeMaterialsForCloud(rawProject.materials);
+    if (!materials.length) throw new Error('Projekt musi zawierać co najmniej jeden materiał.');
+    const activeMatIdRaw = sanitizeDocId(rawProject.activeMaterialId, 'mat').slice(0, 80);
+    const activeMaterialId = materials.some((m) => m.id === activeMatIdRaw)
+      ? activeMatIdRaw
+      : String(materials[0].id);
+    const name = String(rawProject.name || 'Nowy projekt').trim().slice(0, 120) || 'Nowy projekt';
+
+    const ref = doc(db, 'projects', projectId);
+    const path = `projects/${projectId}`;
+    try {
+      const existing = await getDoc(ref);
+      if (existing.exists()) {
+        await updateDoc(ref, {
+          name,
+          activeMaterialId,
+          materials,
+          itemCount,
+          materialCount: materials.length,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(ref, {
+          ownerId: fbUser.uid,
+          name,
+          activeMaterialId,
+          materials,
+          itemCount,
+          materialCount: materials.length,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      return projectId;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, path);
+    }
+  },
+  async deleteProject(projectId: string): Promise<void> {
+    const fbUser = auth.currentUser;
+    if (!fbUser || !fbUser.emailVerified) return;
+    const safeId = sanitizeDocId(projectId, 'proj');
+    const path = `projects/${safeId}`;
+    try {
+      await deleteDoc(doc(db, 'projects', safeId));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  },
+  // ── Wiadomości kontaktowe ────────────────────────────────────────────────
+  async listContactMessages(): Promise<Record<string, unknown>[]> {
+    const fbUser = auth.currentUser;
+    if (!fbUser || !(await resolveIsAdmin(fbUser))) {
+      throw new Error('Brak uprawnień administratora.');
+    }
+    const path = 'contactMessages';
+    try {
+      const q = query(collection(db, 'contactMessages'), limit(100));
+      const snap = await getDocs(q);
+      const rows = snap.docs.map((d) => {
+        const m = d.data();
+        return {
+          id: d.id,
+          name: String(m.name || ''),
+          email: String(m.email || ''),
+          message: String(m.message || ''),
+          createdAt: toIsoString(m.createdAt),
+          source: 'firebase',
+        };
+      });
+      rows.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      return rows;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, path);
+    }
+  },
+  async submitContactMessage(input: { name?: string; email: string; message: string }): Promise<string> {
+    const id = sanitizeDocId(`msg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`, 'msg');
+    const path = `contactMessages/${id}`;
+    try {
+      await setDoc(doc(db, 'contactMessages', id), {
+        name: String(input.name || '').trim().slice(0, 100),
+        email: normalizeEmail(input.email).slice(0, 254),
+        message: String(input.message || '').trim().slice(0, 5000),
+        createdAt: serverTimestamp(),
+      });
+      return id;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, path);
+    }
+  },
+};
+
+declare global {
+  interface Window {
+    CutlistFirebase?: typeof cutlistFirebaseBridge;
+  }
+}
+
+window.CutlistFirebase = cutlistFirebaseBridge;
+window.dispatchEvent(new CustomEvent('cutlist:firebase-ready', { detail: cutlistFirebaseBridge }));
