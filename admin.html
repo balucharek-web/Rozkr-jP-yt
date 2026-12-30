@@ -117,7 +117,7 @@
     <div class="topbar">
       <div>
         <h1>Panel administratora — Rozkrój Pro</h1>
-        <div class="subtitle" id="adminSubtitle">Dostęp zamknięty (biała lista e-mail) • silnik obliczeniowy działa wyłącznie na serwerze</div>
+        <div class="subtitle" id="adminSubtitle">Dostęp zamknięty (biała lista e-mail) • silnik rozkroju działa lokalnie w przeglądarce</div>
       </div>
       <div class="toolbar">
         <button type="button" onclick="window.location.href='/'">← Wróć do konfiguratora</button>
@@ -147,7 +147,7 @@
       <div class="section-heading">
         <div>
           <h2>Uprawnieni użytkownicy (biała lista)</h2>
-          <p class="settings-help" style="margin-bottom:0;">Tylko adresy Google znajdujące się na tej liście (oraz konto administratora) mogą uruchamiać silnik rozkroju na serwerze.</p>
+          <p class="settings-help" style="margin-bottom:0;">Tylko adresy Google znajdujące się na tej liście (oraz konto administratora) mogą korzystać z konfiguratora i synchronizacji projektów w Firebase.</p>
         </div>
       </div>
       <form class="add-user-form" onsubmit="return handleAddUser(event)" style="margin-top:14px;">
@@ -240,7 +240,7 @@
     document.getElementById('adminPage').classList.remove('hidden');
     var sub = document.getElementById('adminSubtitle');
     if (sub && user) {
-      sub.textContent = 'Zalogowano: ' + user.email + ' • silnik rozkroju działa wyłącznie na serwerze';
+      sub.textContent = 'Zalogowano: ' + user.email + ' • silnik rozkroju działa w przeglądarce';
     }
     showMessage('', '');
     refreshAll();

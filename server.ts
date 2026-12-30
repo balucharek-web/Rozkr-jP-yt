@@ -1,14 +1,11 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import express, { type Request } from 'express';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import nodemailer from 'nodemailer';
-import { createServer as createViteServer } from 'vite';
-import { verifyFirebaseIdToken, checkUserAllowlisted } from './server/auth.ts';
-import { runServerOptimization } from './server/solver.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -70,7 +67,6 @@ function persistStore(): Promise<void> {
   return writeChain;
 }
 
-// ── Rate limiter ───────────────────────────────────────────────────────────
 const rateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
 
 function getClientIp(req: Request): string {
@@ -92,7 +88,6 @@ function consumeRateLimit(scope: string, key: string, maxRequests: number, windo
   return true;
 }
 
-// ── Opcjonalna wysyłka e-mail SMTP ─────────────────────────────────────────
 function getSmtpTransporter() {
   const host = String(process.env.SMTP_HOST || '').trim();
   const user = String(process.env.SMTP_USER || '').trim();
@@ -126,163 +121,33 @@ async function sendContactEmailIfConfigured(name: string, email: string, message
   }
 }
 
-function extractBearerToken(req: Request): string {
-  const authHeader = String(req.headers.authorization || '').trim();
-  if (authHeader.toLowerCase().startsWith('bearer ')) {
-    return authHeader.slice(7).trim();
-  }
-  return '';
-}
-
 async function bootstrap() {
   await loadStore();
 
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '4mb' }));
+  app.use(express.json({ limit: '1mb' }));
 
-  // Dodatkowe nagłówki bezpieczeństwa + blokada dostępu do katalogu server/
-  app.use((req, res, next) => {
-    const p = req.path.toLowerCase();
-    if (p.startsWith('/server') || p.includes('/engine/')) {
-      res.status(404).end();
-      return;
-    }
+  app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     next();
   });
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, mode: 'invite-only', engine: 'server-side' });
+    res.json({ ok: true, mode: 'invite-only', engine: 'client-side' });
   });
 
   app.get('/api/config/public', (_req, res) => {
     res.json({
       ok: true,
       mode: 'invite-only',
-      engine: 'server-side',
+      engine: 'client-side',
       smtpEnabled: Boolean(getSmtpTransporter()),
     });
   });
 
-  // ── Weryfikacja dostępu (biala lista Google / Firebase) ──────────────────
-  app.get('/api/access/status', async (req, res) => {
-    const token = extractBearerToken(req);
-    if (!token) {
-      res.status(401).json({ ok: false, allowed: false, error: 'Zaloguj się kontem Google.' });
-      return;
-    }
-    try {
-      const user = await verifyFirebaseIdToken(token);
-      const access = await checkUserAllowlisted(user);
-      res.json({
-        ok: true,
-        uid: user.uid,
-        email: user.email,
-        emailVerified: user.emailVerified,
-        allowed: access.allowed,
-        isAdmin: access.isAdmin,
-      });
-    } catch (err) {
-      res.status(401).json({
-        ok: false,
-        allowed: false,
-        error: err instanceof Error ? err.message : 'Nieprawidłowa sesja.',
-      });
-    }
-  });
-
-  // ── Chroniony silnik rozkroju (działa WYŁĄCZNIE na serwerze) ─────────────
-  app.post('/api/calculate', async (req, res) => {
-    const token = extractBearerToken(req);
-    if (!token) {
-      res.status(401).json({
-        ok: false,
-        code: 'AUTH_REQUIRED',
-        error: 'Zaloguj się kontem Google, aby obliczyć rozkrój.',
-      });
-      return;
-    }
-
-    let user;
-    try {
-      user = await verifyFirebaseIdToken(token);
-    } catch (err) {
-      res.status(401).json({
-        ok: false,
-        code: 'INVALID_TOKEN',
-        error: err instanceof Error ? err.message : 'Sesja wygasła. Zaloguj się ponownie.',
-      });
-      return;
-    }
-
-    const access = await checkUserAllowlisted(user);
-    if (!access.allowed) {
-      res.status(403).json({
-        ok: false,
-        code: 'ACCESS_DENIED',
-        error: 'Twoje konto nie znajduje się na liście uprawnionych użytkowników. Skontaktuj się z administratorem.',
-      });
-      return;
-    }
-
-    if (!consumeRateLimit('calculate', user.uid, 30, 60)) {
-      res.status(429).json({
-        ok: false,
-        code: 'RATE_LIMIT',
-        error: 'Zbyt wiele obliczeń w krótkim czasie. Odczekaj chwilę i spróbuj ponownie.',
-      });
-      return;
-    }
-
-    const body = req.body || {};
-    const items = Array.isArray(body.items) ? body.items : [];
-    const availableSheets = Array.isArray(body.availableSheets) ? body.availableSheets : [];
-    const existingSheets = Array.isArray(body.existingSheets) ? body.existingSheets : [];
-    const kerf = Number(body.kerf);
-    const context = body.context && typeof body.context === 'object' ? body.context : undefined;
-    const options = body.options && typeof body.options === 'object' ? body.options : {};
-
-    if (items.length === 0 || availableSheets.length === 0) {
-      res.status(400).json({ ok: false, error: 'Podaj co najmniej jedną płytę i jedną formatkę.' });
-      return;
-    }
-    if (items.length > 500 || availableSheets.length > 100) {
-      res.status(400).json({ ok: false, error: 'Przekroczono limit liczby formatek (500) lub płyt (100).' });
-      return;
-    }
-    if (!Number.isFinite(kerf) || kerf < 0 || kerf > 50) {
-      res.status(400).json({ ok: false, error: 'Nieprawidłowa szerokość rzazu (kerf).' });
-      return;
-    }
-
-    const startedAt = Date.now();
-    try {
-      const result = await runServerOptimization({
-        context,
-        items,
-        availableSheets,
-        existingSheets,
-        kerf,
-        options,
-      });
-      res.json({
-        ok: true,
-        result,
-        durationMs: Date.now() - startedAt,
-      });
-    } catch (err) {
-      console.error('[solver] Błąd obliczeń na serwerze:', err);
-      res.status(500).json({
-        ok: false,
-        error: err instanceof Error ? err.message : 'Błąd podczas obliczania rozkroju.',
-      });
-    }
-  });
-
-  // ── Formularz kontaktowy ─────────────────────────────────────────────────
   app.post('/api/contact', async (req, res) => {
     const ip = getClientIp(req);
     if (!consumeRateLimit('contact', ip, 6, 3600)) {
@@ -312,8 +177,8 @@ async function bootstrap() {
     res.json({ ok: true, emailed });
   });
 
-  // ── Vite w dev / statyczny dist w produkcji ──────────────────────────────
   if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -341,7 +206,7 @@ async function bootstrap() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[server] Rozkrój Pro działa na http://localhost:${PORT} (tryb: invite-only, silnik: server-side)`);
+    console.log(`[server] Rozkrój Pro działa na http://localhost:${PORT} (tryb: invite-only, silnik: client-side)`);
   });
 }
 

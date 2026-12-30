@@ -3895,7 +3895,80 @@ function findVerticalFirstCandidate(items, sheetH, sheetGrainDir) {
   return null;
 }
 
-function optimizedWithVerticalFirst() { throw new Error('Silnik optymalizacji działa wyłącznie na serwerze.'); }
+function optimizedWithVerticalFirst(items, sw, sh, kerf) {
+  const candidate = findVerticalFirstCandidate(items, sh, sheetGrainDirection);
+  if (!candidate) {
+    return optimizedMultiStrategy(items, sw, sh, kerf);
+  }
+
+  const dims = getItemPlacementDims(candidate, sheetGrainDirection);
+  const cutWidth = dims.w;
+
+  // Dynamiczny próg szerokości: 60% dla dużych płyt, 70% dla małych
+  const maxWidthThreshold = sw > 1500 ? sw * 0.6 : sw * 0.7;
+
+  if (cutWidth + kerf >= maxWidthThreshold) {
+    return optimizedMultiStrategy(items, sw, sh, kerf);
+  }
+
+  const remainingItems = items.filter(it => it.id !== candidate.id);
+
+  const rest = optimizedMultiStrategy(
+    remainingItems,
+    sw - cutWidth - kerf,
+    sh,
+    kerf
+  );
+
+  if (!rest || rest.sheets.length === 0) {
+    return optimizedMultiStrategy(items, sw, sh, kerf);
+  }
+
+let sheet = createSheet(sw, sh);
+sheet.solverFamily = 'custom';
+const horizontalEndX = Math.max(
+  ...rest.sheets[0].rects.map(r => r.x + r.w)
+);
+
+sheet.strategy = 'expert-vertical-first';
+sheet.firstVerticalCut = {
+  direction: 'vertical',
+  x: horizontalEndX
+};
+
+sheet.levels = rest.sheets[0].levels || [];
+
+
+  sheet.rects.push({
+    id: candidate.id,
+    groupId: candidate.groupId,
+    x: sheet.firstVerticalCut.x,
+    y: 0,
+    w: dims.w,
+    h: dims.h,
+    rotated: dims.rotated,
+    origW: candidate.w,
+    origH: candidate.h,
+    grain: candidate.grain,
+    edges: candidate.edges,
+    colorIndex: candidate.colorIndex
+  });
+
+  for (const r of rest.sheets[0].rects) {
+    sheet.rects.push({ ...r });
+  }
+
+  // Oblicz odpady dla płyty
+  calculateWastes(sheet, kerf);
+
+  return {
+    sheets: [sheet, ...rest.sheets.slice(1)],
+    skipped: rest.skipped,
+    strategy: 'expert-vertical-first',
+    utilization: rest.utilization,
+    solverFamily: 'custom'
+  };
+}
 function chooseBetterResult(a, b) {
   if (!b) return a;
   if (b.sheets.length < a.sheets.length) return b;
@@ -9635,7 +9708,627 @@ function cutlistGuillotinePack(itemsToPlace, sw, sh, kerf, options = {}) {
   });
 }
 
-function optimizedMultiStrategy() { throw new Error('Silnik optymalizacji działa wyłącznie na serwerze.'); }
+function optimizedMultiStrategy(itemsToPlace, sw, sh, kerf) {
+  panelSawStrict2Stage = true;
+  const optimizedStrategyStartedAt = getSolverNowMs();
+  const optimizedStrategyCacheKey = buildOptimizedMultiStrategyCacheKey(itemsToPlace, sw, sh, kerf);
+  const cachedOptimizedStrategy = getSolverCacheEntry(solverOptimizedStrategyResultCache, optimizedStrategyCacheKey);
+  if (cachedOptimizedStrategy !== undefined) {
+    recordOptimizationTiming('optimizedMultiStrategy', getSolverNowMs() - optimizedStrategyStartedAt, { cacheHit: true });
+    return cachedOptimizedStrategy;
+  }
+  const finishOptimizedStrategy = (result) => {
+    rememberSolverCacheEntry(solverOptimizedStrategyResultCache, optimizedStrategyCacheKey, result, SOLVER_RESULT_CACHE_LIMIT);
+    recordOptimizationTiming('optimizedMultiStrategy', getSolverNowMs() - optimizedStrategyStartedAt, { cacheMiss: true });
+    return result;
+  };
+
+  if (panelSawStrict2Stage) {
+    const baseItems = groupIdenticalRects(itemsToPlace, { preserveOrder: true });
+    const target = getOptimizationTarget();
+    const itemCount = baseItems.length;
+    const aspectRatio = Math.max(sw, sh) / Math.max(1, Math.min(sw, sh));
+    const familyCount = new Set(baseItems.map(item => `${Math.min(item.w, item.h)}x${Math.max(item.w, item.h)}_${item.grain || 'any'}`)).size;
+    const strictSearchMode = activeOptimizationProfile && activeOptimizationProfile.resolvedMode
+      ? activeOptimizationProfile.resolvedMode
+      : (activeOptimizationProfile && activeOptimizationProfile.name ? activeOptimizationProfile.name : 'standard');
+    const strictDeepMode = strictSearchMode === 'deep';
+    const useDeepSearch = strictDeepMode && (target === 'production' || target === 'remnants');
+    const allStrictVariantDefs = [
+      {
+        name: 'cutlist-core',
+        options: {
+          stripLookaheadMultiplier: useDeepSearch ? 1.28 : 1.18,
+          subStripLookaheadMultiplier: useDeepSearch ? 1.32 : 1.20,
+          blockedPenaltyWeight: useDeepSearch ? 1.85 : 1.65,
+          laneBonusWeight: useDeepSearch ? 1.72 : 1.48,
+          familyBonusWeight: useDeepSearch ? 1.90 : 1.60,
+          stripBeamWidth: itemCount <= 24 ? 5 : 4,
+          stripBeamDepth: useDeepSearch ? 4 : 3,
+          stripBeamBranchLimit: 5,
+          stripBeamFutureWeight: useDeepSearch ? 0.80 : 0.72,
+          subStripBeamWidth: itemCount <= 24 ? 5 : 4,
+          subStripBeamDepth: useDeepSearch ? 4 : 3,
+          subStripBeamBranchLimit: 5,
+          subStripBeamFutureWeight: useDeepSearch ? 0.82 : 0.74
+        }
+      },
+      {
+        name: 'balanced',
+        options: {
+          stripBeamWidth: itemCount <= 24 ? 4 : 3,
+          stripBeamDepth: useDeepSearch ? 3 : 2,
+          stripBeamBranchLimit: itemCount <= 24 ? 4 : 3,
+          stripBeamFutureWeight: useDeepSearch ? 0.68 : 0.58,
+          subStripBeamWidth: itemCount <= 24 ? 4 : 3,
+          subStripBeamDepth: useDeepSearch ? 3 : 2,
+          subStripBeamBranchLimit: itemCount <= 24 ? 4 : 3,
+          subStripBeamFutureWeight: useDeepSearch ? 0.70 : 0.60
+        }
+      },
+      {
+        name: 'preserve-lanes',
+        options: {
+          stripLookaheadMultiplier: useDeepSearch ? 1.12 : 1.08,
+          subStripLookaheadMultiplier: useDeepSearch ? 1.16 : 1.10,
+          blockedPenaltyWeight: useDeepSearch ? 1.40 : 1.28,
+          laneBonusWeight: 1.28,
+          familyBonusWeight: 1.05,
+          stripBeamWidth: itemCount <= 24 ? 5 : 4,
+          stripBeamDepth: useDeepSearch ? 3 : 2,
+          stripBeamBranchLimit: 4,
+          stripBeamFutureWeight: useDeepSearch ? 0.74 : 0.64,
+          subStripBeamWidth: itemCount <= 24 ? 5 : 4,
+          subStripBeamDepth: useDeepSearch ? 3 : 2,
+          subStripBeamBranchLimit: 4,
+          subStripBeamFutureWeight: useDeepSearch ? 0.76 : 0.66
+        }
+      },
+      {
+        name: 'family-series',
+        options: {
+          stripLookaheadMultiplier: 1.02,
+          subStripLookaheadMultiplier: 1.04,
+          blockedPenaltyWeight: 1.18,
+          laneBonusWeight: 1.08,
+          familyBonusWeight: 1.55,
+          stripBeamWidth: itemCount <= 24 ? 4 : 3,
+          stripBeamDepth: 3,
+          stripBeamBranchLimit: 4,
+          stripBeamFutureWeight: 0.66,
+          subStripBeamWidth: itemCount <= 24 ? 4 : 3,
+          subStripBeamDepth: 3,
+          subStripBeamBranchLimit: 4,
+          subStripBeamFutureWeight: 0.68
+        }
+      }
+    ];
+    if (itemCount <= 32 || aspectRatio >= 1.7 || familyCount >= 4) {
+      allStrictVariantDefs.push({
+        name: 'compact-fill',
+        options: {
+          stripLookaheadMultiplier: target === 'production' ? 1.18 : 1.12,
+          subStripLookaheadMultiplier: 1.10,
+          blockedPenaltyWeight: 0.90,
+          laneBonusWeight: 0.92,
+          familyBonusWeight: 0.90,
+          stripBeamWidth: itemCount <= 24 ? 3 : 2,
+          stripBeamDepth: 2,
+          stripBeamBranchLimit: 5,
+          stripBeamFutureWeight: 0.52,
+          subStripBeamWidth: itemCount <= 24 ? 3 : 2,
+          subStripBeamDepth: 2,
+          subStripBeamBranchLimit: 5,
+          subStripBeamFutureWeight: 0.54
+        }
+      });
+    }
+    const baseStrictVariantLimit = itemCount > 48 ? 2 : (itemCount > 24 ? 3 : 4);
+    const strictVariantLimit = strictDeepMode
+      ? baseStrictVariantLimit
+      : Math.min(baseStrictVariantLimit, strictSearchMode === 'fast' ? 1 : (itemCount > 24 ? 2 : 3));
+    const strictVariantDefs = allStrictVariantDefs.slice(0, strictVariantLimit);
+
+    const buildStrictCandidate = (items, firstStage, variantDef) => {
+      const candidate = strict2StageStripPack(items, sw, sh, kerf, firstStage, 1, {
+        ...((variantDef && variantDef.options) ? variantDef.options : {}),
+        variantName: (variantDef && variantDef.name) ? variantDef.name : 'balanced'
+      });
+      if (candidate) {
+        candidate.searchKey = candidate.searchKey || `strict2stage|${(variantDef && variantDef.name) ? variantDef.name : 'balanced'}|${firstStage}`;
+      }
+      return candidate;
+    };
+
+    const normalizeSingleSheetCandidate = (sheet, skippedCount, searchKey) => {
+      if (sheet) {
+        calculateWastes(sheet, kerf);
+        rebuildCutPlanFromLayout(sheet);
+      }
+      const normalized = summarizeOptimizationResult({
+        sheets: sheet ? [sheet] : [],
+        skipped: Math.max(0, Number(skippedCount) || 0),
+        searchKey: searchKey || ''
+      }, 1);
+      normalized.searchKey = searchKey || normalized.searchKey;
+      return normalized;
+    };
+
+    const isPanelSawStrictSummary = (summary) => {
+      if (!summary || !Array.isArray(summary.sheets)) return false;
+      for (const sheet of summary.sheets) {
+        if (!sheet || !Array.isArray(sheet.rects) || sheet.rects.length === 0) continue;
+        if (!sheet.cutPlan || sheet.cutPlan.mode !== 'strict-2stage') return false;
+        if (!sheet.strict2Stage || !Array.isArray(sheet.strict2Stage.strips)) return false;
+        if (!doesStrict2StageMatchRects(sheet)) return false;
+      }
+      return validateStrict2StageSheets(summary.sheets, kerf).length === 0;
+    };
+
+    const improveSingleSheetByGapFill = (candidate) => {
+      if (!candidate || !Array.isArray(candidate.sheets) || candidate.sheets.length === 0) {
+        const emptySummary = summarizeOptimizationResult(candidate, 1);
+        if (emptySummary && candidate && candidate.searchKey) emptySummary.searchKey = candidate.searchKey;
+        return emptySummary;
+      }
+
+      const firstSheet = candidate.sheets[0];
+      const placedIds = new Set((firstSheet && Array.isArray(firstSheet.rects) ? firstSheet.rects : []).map(rect => rect.id));
+      const remainingItems = baseItems.filter(item => !placedIds.has(item.id));
+      return normalizeSingleSheetCandidate(firstSheet, remainingItems.length, candidate.searchKey || 'strict2stage');
+    };
+
+    const evaluateStrictSingleSheetLookahead = (candidate) => improveSingleSheetByGapFill(candidate);
+
+    const portfolioEntries = [];
+    let bestEntry = null;
+    for (const variantDef of strictVariantDefs) {
+      for (const firstStage of ['horizontal', 'vertical']) {
+        const candidate = buildStrictCandidate(baseItems, firstStage, variantDef);
+        if (!candidate) continue;
+        const summary = evaluateStrictSingleSheetLookahead(candidate);
+        if (!isPanelSawStrictSummary(summary)) continue;
+        const entry = { candidate: summary, summary, variantName: variantDef.name, firstStage };
+        portfolioEntries.push(entry);
+        if (!bestEntry || compareStrict2StageResults(bestEntry.summary, summary) === summary) bestEntry = entry;
+      }
+    }
+
+    if (portfolioEntries.length === 0 && !panelSawStrict2Stage) {
+      const shouldRunFallbackPortfolio = true;
+
+      if (shouldRunFallbackPortfolio) {
+        const fallbackVariantLimit = itemCount <= 16 ? 5 : (itemCount <= 32 ? 4 : 3);
+        const fallbackItemVariants = buildItemOrderVariants(baseItems).slice(0, fallbackVariantLimit);
+        const fallbackPackers = [
+          { name: 'fallback-maxrects-ssf', pack: (items, pw, ph, pk) => maxRectsPack(items, pw, ph, pk, { heuristic: 'short-side' }) },
+          { name: 'fallback-maxrects-lsf', pack: (items, pw, ph, pk) => maxRectsPack(items, pw, ph, pk, { heuristic: 'long-side' }) },
+          { name: 'fallback-maxrects-baf', pack: (items, pw, ph, pk) => maxRectsPack(items, pw, ph, pk, { heuristic: 'area-fit' }) },
+          { name: 'fallback-maxrects-bl', pack: (items, pw, ph, pk) => maxRectsPack(items, pw, ph, pk, { heuristic: 'bottom-left' }) }
+        ];
+
+        for (const packerDef of fallbackPackers) {
+          for (const itemVariant of fallbackItemVariants) {
+            const result = packerDef.pack(itemVariant.items, sw, sh, kerf);
+            const packedSheet = result && result.sheet ? result.sheet : null;
+            if (!packedSheet || !Array.isArray(packedSheet.rects) || packedSheet.rects.length === 0) continue;
+
+            packedSheet.strategy = packerDef.name;
+            const normalized = normalizeSingleSheetCandidate(
+              packedSheet,
+              Array.isArray(result.notPlaced) ? result.notPlaced.length : Math.max(0, baseItems.length - packedSheet.rects.length),
+              `${packerDef.name}|${itemVariant.name}`
+            );
+            const entry = { candidate: normalized, summary: normalized, variantName: packerDef.name, firstStage: 'free' };
+            portfolioEntries.push(entry);
+            if (!bestEntry || compareStrict2StageResults(bestEntry.summary, normalized) === normalized) bestEntry = entry;
+          }
+        }
+      }
+
+      // === CUTLIST-STYLE FREE-RECT PACKER ===========================================
+      // Dodajemy 9-ty wariant do portfolio: prawdziwy guillotine free-rect packer
+      // jak w Cutlist Optimizer. NIE dzieli płyty na pasy — upakowuje formatki
+      // w jednym rogu z konsolidacją odpadu w przeciwnym. Score override poniżej
+      // (preferujący max largestUsableRemnantArea) automatycznie wybierze ten
+      // wariant, jeśli da większy pojedynczy odpad niż 8 wariantów strict-2-stage.
+      try {
+        const cutlistRaw = cutlistGuillotinePack(baseItems, sw, sh, kerf);
+        const cutlistSheets = (cutlistRaw && Array.isArray(cutlistRaw.sheets)) ? cutlistRaw.sheets.filter(sheet => sheet && Array.isArray(sheet.rects) && sheet.rects.length > 0) : [];
+        if (cutlistSheets.length > 0) {
+          for (const sheet of cutlistSheets) {
+            sheet.strategy = 'cutlist-freerect';
+          }
+          const cutlistNormalized = summarizeOptimizationResult({
+            sheets: cutlistSheets,
+            skipped: cutlistRaw.skipped || 0,
+            searchKey: `cutlist-freerect|${cutlistRaw.cutlistPass || 'multi'}`
+          }, cutlistSheets.length);
+          cutlistNormalized.searchKey = `cutlist-freerect|${cutlistRaw.cutlistPass || 'multi'}`;
+          const cutlistEntry = {
+            candidate: cutlistNormalized,
+            summary: cutlistNormalized,
+            variantName: 'cutlist-freerect',
+            firstStage: cutlistRaw.cutlistPass || 'multi'
+          };
+          portfolioEntries.push(cutlistEntry);
+          if (!bestEntry || compareStrict2StageResults(bestEntry.summary, cutlistNormalized) === cutlistNormalized) {
+            bestEntry = cutlistEntry;
+          }
+        }
+      } catch (e) {
+        console.warn('[cutlist-freerect] błąd packera:', e && e.message ? e.message : e);
+      }
+
+      // KLUCZOWA ZMIANA: spośród wszystkich wariantów z TĄ SAMĄ liczbą płyt
+      // i TĄ SAMĄ liczbą skipped co wybrany komparatorem — wybierz ten z NAJMNIEJSZYM
+      // scrap (czyli najmniej drobnych ścinków). To jest istota stylu Cutlist:
+      // mniej drobnego marnowania = więcej zachowanych dużych użytecznych odpadów.
+      //
+      // W Twoim wsadzie cutlist-core/horizontal i balanced/horizontal dawały IDENTYCZNE
+      // metryki (frag=9.07, scrap=212547) — czyli ten sam fizyczny układ. Ale
+      // cutlist-core/vertical miał scrap=140270 (o 34% mniej drobnego odpadu!).
+      // Bez tej zmiany komparator wybierał horizontal przez wyższą fragmentation
+      // przewagę vertical w scrap.
+      if (bestEntry && bestEntry.candidate) {
+        const bestSheets = (bestEntry.candidate.sheets || []).length;
+        const bestSkipped = bestEntry.candidate.skipped || 0;
+        // Wszyscy kandydaci z wynikiem najwyższego rzędu (te same płyty + skipped)
+        const tiedEntries = portfolioEntries.filter(entry =>
+          entry && entry.candidate &&
+          ((entry.candidate.sheets || []).length === bestSheets) &&
+          ((entry.candidate.skipped || 0) === bestSkipped)
+        );
+        if (tiedEntries.length > 1 && target !== 'production') {
+          // Score Cutlist-style — kluczowa zmiana w v6:
+          // GŁÓWNY priorytet to MAKSYMALNY POJEDYNCZY usable remnant
+          // (largestUsableRemnantArea). To jest bezpośredni proxy dla "Cutlist-look":
+          // Cutlist konsoliduje odpad w jeden duży blok, więc spośród wariantów
+          // o tej samej liczbie płyt wybieramy ten, gdzie istnieje JEDEN największy
+          // ciągły remnant.
+          // Drugorzędnie premiujemy "kwadratowy" kształt (krótszy bok dużego remnantu),
+          // potem niski scrap, wysoki suma-remnant i niską fragmentację.
+          const cutlistScore = (entry) => {
+            const c = entry.candidate || {};
+            const scrap = (typeof c.totalScrapArea === 'number') ? c.totalScrapArea : Infinity;
+            const remnant = (typeof c.totalUsableRemnantScore === 'number') ? c.totalUsableRemnantScore : 0;
+            const frag = (typeof c.totalWasteFragmentationPenalty === 'number') ? c.totalWasteFragmentationPenalty : Infinity;
+            const largest = (typeof c.largestUsableRemnantArea === 'number') ? c.largestUsableRemnantArea : 0;
+            const largestShort = (typeof c.largestUsableRemnantShortSide === 'number') ? c.largestUsableRemnantShortSide : 0;
+            const cutlistBonus = (entry.variantName === 'cutlist-freerect') ? -2e9 : 0;
+            const familyPenalty = getSolverFamilyPriority(c) * 1e12;
+            return familyPenalty + cutlistBonus - (largest * 5) - (largestShort * 1000) + scrap - (remnant * 5000) + (frag * 8000);
+          };
+          let bestCutlistEntry = tiedEntries[0];
+          let bestCutlistScore = cutlistScore(bestCutlistEntry);
+          for (let i = 1; i < tiedEntries.length; i++) {
+            const s = cutlistScore(tiedEntries[i]);
+            if (s < bestCutlistScore) {
+              bestCutlistScore = s;
+              bestCutlistEntry = tiedEntries[i];
+            }
+          }
+          bestEntry = bestCutlistEntry;
+        }
+      }
+
+    }
+
+    const chosen = bestEntry && bestEntry.candidate
+      ? bestEntry.candidate
+      : summarizeOptimizationResult({ sheets: [], skipped: baseItems.length, searchKey: 'strict2stage|none', solverFamily: 'strict2stage' }, 0);
+    if (chosen && bestEntry && bestEntry.summary) {
+      chosen.searchKey = chosen.searchKey || bestEntry.summary.searchKey || `strict2stage|${bestEntry.variantName}|${bestEntry.firstStage}`;
+    }
+    if (STRICT_2_STAGE_PORTFOLIO_DEBUG_LOGS) try {
+      // ROZSZERZONY LOG: pokazuje metryki, które realnie odróżniają układy.
+      const fmt = (v) => (typeof v === 'number' && Number.isFinite(v))
+        ? (Math.abs(v) >= 1000 ? Math.round(v).toString() : v.toFixed(2))
+        : '?';
+      const label = portfolioEntries.map(entry => {
+        const cand = entry.candidate || {};
+        const sheetCount = (cand.sheets || []).length;
+        const skipped = cand.skipped || 0;
+        const frag = cand.totalWasteFragmentationPenalty;
+        const spread = cand.fillSpreadPenalty;
+        const scrap = cand.totalScrapArea;
+        const remnant = cand.totalUsableRemnantScore;
+        const lgArea = cand.largestUsableRemnantArea;
+        const lgDims = cand.largestUsableRemnantDims || { w: 0, h: 0 };
+        const lgLabel = (lgDims.w && lgDims.h)
+          ? `${Math.round(lgDims.w)}x${Math.round(lgDims.h)}=${fmt(lgArea)}`
+          : '0';
+        return `${entry.variantName}/${entry.firstStage}: sheets=${sheetCount}, skipped=${skipped}, frag=${fmt(frag)}, spread=${fmt(spread)}, scrap=${fmt(scrap)}, remnant=${fmt(remnant)}, largest=${lgLabel}`;
+      }).join(' | ');
+      const chosenLabel = bestEntry ? `${bestEntry.variantName}/${bestEntry.firstStage}` : 'balanced/horizontal';
+      console.log(`[strict 2-stage] Portfolio dla płyty ${sw}x${sh} (kerf=${kerf}, target=${target}): ${label} => wybrano ${chosenLabel}`);
+    } catch (_) {}
+    return finishOptimizedStrategy(chosen);
+  }
+
+  // Inteligentne grupowanie identycznych formatek przed optymalizacją
+  const groupedItems = groupIdenticalRects(itemsToPlace);
+  let canonicalBest = null;
+
+  try {
+    const cutlistRaw = cutlistGuillotinePack(groupedItems, sw, sh, kerf);
+    const cutlistSheets = (cutlistRaw && Array.isArray(cutlistRaw.sheets)) ? cutlistRaw.sheets.filter(sheet => sheet && Array.isArray(sheet.rects) && sheet.rects.length > 0) : [];
+    if (cutlistSheets.length > 0) {
+      const cutlistNormalized = summarizeOptimizationResult({
+        ...cutlistRaw,
+        sheets: cutlistSheets,
+        skipped: cutlistRaw.skipped || 0,
+        searchKey: `cutlist-freerect|${cutlistRaw.cutlistPass || 'multi'}`
+      }, cutlistSheets.length);
+      cutlistNormalized.searchKey = cutlistNormalized.searchKey || `cutlist-freerect|${cutlistRaw.cutlistPass || 'multi'}`;
+      canonicalBest = compareStrict2StageResults(canonicalBest, cutlistNormalized);
+    }
+  } catch (e) {
+    console.warn('[cutlist-freerect] błąd packera:', e && e.message ? e.message : e);
+  }
+
+  const canonicalVariantLimit = groupedItems.length <= 16 ? 5 : (groupedItems.length <= 32 ? 4 : 3);
+  const canonicalItemVariants = buildItemOrderVariants(groupedItems).slice(0, canonicalVariantLimit);
+  const canonicalPackers = [
+    { name: 'fallback-maxrects-ssf', pack: (items, pw, ph, pk) => maxRectsPack(items, pw, ph, pk, { heuristic: 'short-side' }) },
+    { name: 'fallback-maxrects-lsf', pack: (items, pw, ph, pk) => maxRectsPack(items, pw, ph, pk, { heuristic: 'long-side' }) },
+    { name: 'fallback-maxrects-baf', pack: (items, pw, ph, pk) => maxRectsPack(items, pw, ph, pk, { heuristic: 'area-fit' }) },
+    { name: 'fallback-maxrects-bl', pack: (items, pw, ph, pk) => maxRectsPack(items, pw, ph, pk, { heuristic: 'bottom-left' }) }
+  ];
+
+  for (const packerDef of canonicalPackers) {
+    for (const itemVariant of canonicalItemVariants) {
+      const result = packerDef.pack(itemVariant.items, sw, sh, kerf);
+      const packedSheet = result && result.sheet ? result.sheet : null;
+      if (!packedSheet || !Array.isArray(packedSheet.rects) || packedSheet.rects.length === 0) continue;
+
+      packedSheet.strategy = packerDef.name;
+      calculateWastes(packedSheet, kerf);
+      rebuildCutPlanFromLayout(packedSheet);
+
+      const normalized = summarizeOptimizationResult({
+        sheets: [packedSheet],
+        skipped: Array.isArray(result.notPlaced) ? result.notPlaced.length : Math.max(0, groupedItems.length - packedSheet.rects.length),
+        searchKey: `${packerDef.name}|${itemVariant.name}`
+      }, 1);
+      normalized.searchKey = normalized.searchKey || `${packerDef.name}|${itemVariant.name}`;
+      canonicalBest = compareStrict2StageResults(canonicalBest, normalized);
+    }
+  }
+  
+  // Bardziej precyzyjna klasyfikacja płyt
+  const isSmallSheet = sw <= 1000 || sh <= 1000;
+  const isMediumSheet = (sw > 1000 && sw <= 2000) || (sh > 1000 && sh <= 2000);
+  const isLargeSheet = sw > 2000 || sh > 2000;
+  const isVeryNarrow = Math.min(sw, sh) <= 600;
+  const isSquareish = Math.abs(sw - sh) <= 200;
+  
+  // Analiza formatek dla lepszej strategii
+  const hasLargeItems = groupedItems.some(item => Math.max(item.w, item.h) > Math.min(sw, sh) * 0.6);
+  const hasManySmallItems = groupedItems.filter(item => Math.max(item.w, item.h) < 300).length > 5;
+  const hasVariedSizes = new Set(groupedItems.map(item => `${item.w}x${item.h}`)).size > 3;
+  
+  let strategies = [];
+  
+  if (isSmallSheet) {
+    strategies = [
+      // Specjalistyczne strategie dla małych płyt
+      { 
+        name: "small-fill-gaps", 
+        sort: (a, b) => (b.w * b.h) - (a.w * a.h),
+        packer: "hybrid"
+      },
+      { 
+        name: "small-height-first", 
+        sort: (a, b) => b.h - a.h || (b.w * b.h) - (a.w * a.h),
+        packer: "level"
+      },
+      { 
+        name: "small-width-first", 
+        sort: (a, b) => b.w - a.w || (b.w * b.h) - (a.w * a.h),
+        packer: "level"
+      }
+    ];
+  } else if (isMediumSheet) {
+    strategies = [
+      // Uniwersalne strategie dla średnich płyt
+      { 
+        name: "medium-hybrid", 
+        sort: (a, b) => (b.w * b.h) - (a.w * a.h),
+        packer: "hybrid"
+      },
+      { 
+        name: "medium-level", 
+        sort: (a, b) => Math.max(b.w, b.h) - Math.max(a.w, a.h) || (b.w * b.h) - (a.w * a.h),
+        packer: "level"
+      },
+      { 
+        name: "medium-guillotine", 
+        sort: (a, b) => b.w - a.w || b.h - a.h,
+        packer: "guillotine"
+      }
+    ];
+  } else if (isVeryNarrow) {
+    // Specjalne strategie dla wąskich płyt (jak 1400x530)
+    strategies = [
+      { 
+        name: "narrow-fill", 
+        sort: (a, b) => Math.max(b.w, b.h) - Math.max(a.w, a.h) || (b.w * b.h) - (a.w * a.h),
+        packer: "hybrid"
+      },
+      { 
+        name: "narrow-level", 
+        sort: (a, b) => b.h - a.h || b.w - a.w,
+        packer: "level"
+      }
+    ];
+  } else {
+    // Standardowe strategie dla dużych płyt
+    strategies = [
+      { 
+        name: "large-vertical", 
+        sort: (a, b) => b.w - a.w || b.h - a.h,
+        packer: "level"
+      },
+      { 
+        name: "large-area", 
+        sort: (a, b) => (b.w * b.h) - (a.w * a.h),
+        packer: "level"
+      },
+      { 
+        name: "large-hybrid", 
+        sort: (a, b) => Math.max(b.w, b.h) - Math.max(a.w, a.h),
+        packer: "hybrid"
+      }
+    ];
+  }
+  
+  let bestResult = null;
+  let bestSummary = null;
+  let bestScore = Infinity;
+  
+  for (const strategy of strategies) {
+    const sorted = groupedItems.slice().sort(strategy.sort);
+    let allSheets = [];
+    let remaining = sorted.slice();
+    let totalSkipped = 0;
+    
+    while (remaining.length > 0) {
+      let result;
+      if (strategy.packer === "hybrid") {
+        result = hybridPack(remaining, sw, sh, kerf);
+      } else if (strategy.packer === "guillotine") {
+        result = guillotinePack(remaining, sw, sh, kerf);
+      } else {
+        result = levelPack(remaining, sw, sh, kerf);
+      }
+      if (result.placed.length === 0) {
+        totalSkipped += remaining.length;
+        break;
+      }
+      allSheets.push(result.sheet);
+      remaining = result.notPlaced;
+      
+      // NOWE: Debugowanie pominiętych formatek przy usłojeniu
+      if (sheetGrainEnabled && result.notPlaced.length > 0) {
+        console.log(`Pominięte formatki (strategia: ${strategy.name}):`, result.notPlaced.map(item => 
+          `${item.w}x${item.h}mm (grain: ${item.grain || 'any'})`
+        ));
+      }
+    }
+    
+    let totalUsed = 0;
+    let totalArea = allSheets.length * sw * sh;
+    let totalScrapArea = 0;
+    let totalUsableArea = 0;
+    for (const sheet of allSheets) {
+      totalUsed += sheet.rects.reduce((s, r) => s + r.w * r.h, 0);
+      // Oblicz odpady dla każdej płyty
+      calculateWastes(sheet, kerf);
+      rebuildCutPlanFromLayout(sheet);
+      totalScrapArea += computeScrapAreaFromWastes(sheet.wastes);
+      totalUsableArea += computeUsableAreaFromWastes(sheet.wastes);
+    }
+    
+    const utilization = totalArea > 0 ? (totalUsed / totalArea) * 100 : 0;
+    const effectiveUtilization = totalArea > 0 ? ((totalUsed + totalUsableArea) / totalArea) * 100 : 0;
+    const candidateSummary = summarizeOptimizationResult({
+      sheets: allSheets,
+      skipped: totalSkipped,
+      utilization: utilization.toFixed(1),
+      searchKey: `custom|${strategy.name}`,
+      solverFamily: 'custom'
+    }, allSheets.length);
+    candidateSummary.searchKey = candidateSummary.searchKey || `custom|${strategy.name}`;
+    
+    // Inteligentny scoring - adaptacyjny w zależności od typu płyty
+    let score = ((candidateSummary.usedSheetsCount || allSheets.length) * 260000)
+      + ((candidateSummary.skipped || 0) * 75000)
+      + ((candidateSummary.totalPanelSawPenalty || 0) * 120000)
+      + ((candidateSummary.nonStrictSheetCount || 0) * 85000)
+      + ((candidateSummary.totalStripMixPenalty || 0) * 28000)
+      + ((candidateSummary.totalOrientationMixPenalty || 0) * 24000)
+      + ((candidateSummary.largeRectIsolationPenalty || 0) * 46000)
+      + ((candidateSummary.familyBandSplitPenalty || 0) * 58000)
+      + ((candidateSummary.sharedBandFragmentPenalty || 0) * 36000)
+      + ((candidateSummary.adjacentCutLineFragmentPenalty || 0) * 42000)
+      + ((candidateSummary.smallPartIntrusionPenalty || 0) * 42000)
+      + ((candidateSummary.smallPartScatterPenalty || 0) * 26000)
+      + ((candidateSummary.totalVarietyPenalty || 0) * 4500)
+      + ((candidateSummary.totalSetups || 0) * 9500)
+      + ((candidateSummary.totalDirectionChanges || 0) * 7500)
+      + ((candidateSummary.totalCutSteps || 0) * 1800)
+      + ((candidateSummary.totalCutLengthMm || 0) * 0.16)
+      + ((candidateSummary.fillSpreadPenalty || 0) * 24000)
+      + ((candidateSummary.tailFillPenalty || 0) * 12000)
+      + ((candidateSummary.totalWasteFragmentationPenalty || 0) * 15000)
+      + ((candidateSummary.totalUnderfilledSheetPenalty || 0) * 10000)
+      + ((candidateSummary.totalScrapArea || 0) * 0.012)
+      - ((candidateSummary.totalSeriesScore || 0) * 18000)
+      - ((candidateSummary.totalStripPurityScore || 0) * 9000)
+      - ((candidateSummary.largeRectBandSharingScore || 0) * 26000)
+      - ((candidateSummary.familyBandCohesionScore || 0) * 34000)
+      - ((candidateSummary.sharedBandMergeScore || 0) * 28000)
+      - ((candidateSummary.adjacentCutLineMergeScore || 0) * 32000)
+      - ((candidateSummary.smallPartEdgeBandScore || 0) * 22000)
+      - ((candidateSummary.dominantSmallPartBandShare || 0) * 9000)
+      - ((candidateSummary.largestUsableRemnantArea || 0) * 0.08)
+      - ((candidateSummary.largestUsableRemnantShortSide || 0) * 35)
+      - ((candidateSummary.closedSheetCount || 0) * 6000)
+      - ((candidateSummary.firstSheetFill || 0) * 14000)
+      - ((parseFloat(candidateSummary.utilization) || effectiveUtilization) * 400);
+    
+    // Specjalne premie dla różnych typów strategii
+    if (strategy.name.includes("fill-gaps") || strategy.name.includes("narrow-fill")) {
+      score -= 5000; // Premia za agresywne wypełnianie
+    }
+    
+    if (strategy.name.includes("hybrid") && (isSmallSheet || isVeryNarrow)) {
+      score -= 5000; // Premia dla hybrid na małych/wąskich płytach
+    }
+    
+    // Premia za minimalizację odpadów na małych płytach
+    if (isSmallSheet || isVeryNarrow) {
+      const scrapRatio = totalArea > 0 ? (totalScrapArea / totalArea) : 0;
+      score += scrapRatio * 70000; // Kara za scrap
+    }
+    
+    // Premia za strategie stolarskie (level, guillotine) na dużych płytach
+    if (isLargeSheet && (strategy.packer === "level" || strategy.packer === "guillotine")) {
+      score -= 55000;
+    }
+    
+    const preferredCustomSummary = compareStrict2StageResults(bestSummary, candidateSummary);
+    if (
+      !bestSummary ||
+      preferredCustomSummary === candidateSummary ||
+      (
+        preferredCustomSummary === bestSummary &&
+        score < bestScore - 1e-6
+      )
+    ) {
+      bestScore = score;
+      bestSummary = candidateSummary;
+      bestResult = {
+        sheets: allSheets,
+        skipped: totalSkipped,
+        utilization: utilization.toFixed(1),
+        searchKey: `custom|${strategy.name}`,
+        solverFamily: 'custom'
+      };
+    }
+  }
+  const normalizedCustomResult = bestSummary || (bestResult
+    ? summarizeOptimizationResult(bestResult, Array.isArray(bestResult.sheets) ? bestResult.sheets.length : 0)
+    : null);
+
+  if (normalizedCustomResult && canonicalBest) {
+    return finishOptimizedStrategy(compareStrict2StageResults(normalizedCustomResult, canonicalBest));
+  }
+  if (canonicalBest) return finishOptimizedStrategy(canonicalBest);
+  if (normalizedCustomResult) return finishOptimizedStrategy(normalizedCustomResult);
+  return finishOptimizedStrategy(summarizeOptimizationResult({ sheets: [], skipped: groupedItems.length, solverFamily: 'custom' }, 0));
+}
 
 function calculateWastes(sheet, kerf = 0) {
   if (panelSawStrict2Stage && sheet && sheet.cutPlan && sheet.cutPlan.mode === 'strict-2stage' && Array.isArray(sheet.cutPlan.steps)) {
@@ -10339,7 +11032,58 @@ function cloneSheetsForReuse(sheetList) {
     : [];
 }
 
-function tryBuildPreservedLayoutResult() { return null; }
+function tryBuildPreservedLayoutResult(itemsToPlace, availableSheetsList, existingSheetsList, kerf, options = {}) {
+  if (!options || !options.preserveExistingLayoutOnSheetAdd || !Array.isArray(existingSheetsList) || existingSheetsList.length === 0) return null;
+
+  const preservedSheets = cloneSheetsForReuse(existingSheetsList);
+  if (preservedSheets.length === 0) return null;
+
+  const itemList = Array.isArray(itemsToPlace) ? itemsToPlace.filter(Boolean) : [];
+  const sheetPool = Array.isArray(availableSheetsList) ? availableSheetsList.filter(Boolean) : [];
+  const validItemIds = new Set(itemList.map(item => item && item.id).filter(Boolean));
+  const placedItemIds = new Set();
+  const usedSourceSheetIds = new Set();
+
+  for (const sheet of preservedSheets) {
+    if (!sheet || !sheet.sourceSheetId) return null;
+    usedSourceSheetIds.add(sheet.sourceSheetId);
+    for (const rect of (Array.isArray(sheet.rects) ? sheet.rects : [])) {
+      if (!rect || !rect.id) continue;
+      if (!validItemIds.has(rect.id)) return null;
+      placedItemIds.add(rect.id);
+    }
+  }
+
+  const remainingItems = itemList.filter(item => !placedItemIds.has(item.id));
+  if (remainingItems.length === 0) {
+    return summarizeOptimizationResult({
+      sheets: preservedSheets,
+      skipped: 0,
+      searchKey: 'preserved-layout',
+      requestedOptimizationMode: normalizeOptimizationMode(options && (options.mode ?? options.profile ?? options.optimizationMode ?? optimizationMode)),
+      resolvedOptimizationMode: 'preserved',
+      optimizationProfileName: 'preserved-sheets'
+    }, sheetPool.length);
+  }
+
+  const appendableSheetPool = sheetPool.filter(sheet => !usedSourceSheetIds.has(sheet.id));
+  if (appendableSheetPool.length === 0) return null;
+
+  const appendResult = optimizeForMultipleSheets(remainingItems, appendableSheetPool, kerf, {
+    ...options,
+    silent: true
+  });
+  const appendedSheets = cloneSheetsForReuse(appendResult && appendResult.sheets);
+
+  return summarizeOptimizationResult({
+    sheets: preservedSheets.concat(appendedSheets),
+    skipped: Math.max(0, (appendResult && typeof appendResult.skipped === 'number') ? appendResult.skipped : remainingItems.length),
+    searchKey: `preserved|${appendResult && appendResult.searchKey ? appendResult.searchKey : 'append-only'}`,
+    requestedOptimizationMode: appendResult && appendResult.requestedOptimizationMode ? appendResult.requestedOptimizationMode : normalizeOptimizationMode(options && (options.mode ?? options.profile ?? options.optimizationMode ?? optimizationMode)),
+    resolvedOptimizationMode: appendResult && appendResult.resolvedOptimizationMode ? appendResult.resolvedOptimizationMode : 'preserved',
+    optimizationProfileName: appendResult && appendResult.optimizationProfileName ? `${appendResult.optimizationProfileName}+preserved` : 'preserved-sheets'
+  }, sheetPool.length);
+}
 
 function finalizeOptimizationResultForDisplay(result, kerf) {
   if (!result || !Array.isArray(result.sheets)) return result;
@@ -10377,7 +11121,144 @@ function getInlineAppScriptSourceForWorker() {
   return '';
 }
 
-function buildSolverWorkerBootstrapSource() { return ''; }
+function buildSolverWorkerBootstrapSource(appSource) {
+  return `
+self.window = self;
+function createWorkerDomStubNode() {
+  let textValue = '';
+  return {
+    tagName: 'DIV',
+    style: {},
+    classList: { add(){}, remove(){}, toggle(){ return false; } },
+    appendChild(){},
+    removeChild(){},
+    remove(){},
+    setAttribute(){},
+    getAttribute(){ return null; },
+    addEventListener(){},
+    removeEventListener(){},
+    focus(){},
+    blur(){},
+    querySelector(){ return null; },
+    querySelectorAll(){ return []; },
+    get textContent() { return textValue; },
+    set textContent(value) { textValue = value == null ? '' : String(value); },
+    get innerHTML() { return textValue; },
+    set innerHTML(value) { textValue = value == null ? '' : String(value); }
+  };
+}
+self.document = {
+  activeElement: null,
+  body: (() => {
+    const node = createWorkerDomStubNode();
+    node.style = {};
+    return node;
+  })(),
+  addEventListener(){},
+  removeEventListener(){},
+  getElementById(){ return null; },
+  querySelector(){ return null; },
+  querySelectorAll(){ return []; },
+  createElement(){ return createWorkerDomStubNode(); },
+  createElementNS(){ return createWorkerDomStubNode(); }
+};
+self.alert = function(message) { throw new Error(String(message || 'alert() is not available in worker')); };
+self.confirm = function() { return false; };
+self.requestAnimationFrame = self.requestAnimationFrame || function(callback) {
+  return setTimeout(function() { callback(Date.now()); }, 0);
+};
+self.cancelAnimationFrame = self.cancelAnimationFrame || function(handle) {
+  clearTimeout(handle);
+};
+
+${appSource}
+
+self.addEventListener('message', function(event) {
+  const data = event && event.data ? event.data : {};
+  if (data.type === 'warmup') {
+    const requestId = data.requestId;
+    const startedAt = performance.now();
+    const previousContext = captureOptimizationBenchmarkContext();
+    try {
+      if (data.context) restoreOptimizationBenchmarkContext(data.context);
+      const warmupItems = [{
+        id: 'warmup-item',
+        w: 120,
+        h: 80,
+        edges: { l: false, r: false, t: false, b: false },
+        grain: 'any',
+        colorIndex: 0,
+        name: 'warmup'
+      }];
+      const warmupSheets = [{
+        id: 'warmup-sheet',
+        name: 'Warmup',
+        w: 320,
+        h: 240,
+        type: 'warmup',
+        grainEnabled: false,
+        grainDir: 'horizontal'
+      }];
+      buildItemOrderVariants(warmupItems);
+      buildSheetOrderVariants(warmupSheets);
+      optimizeForMultipleSheets(warmupItems, warmupSheets, 3, { mode: 'fast', silent: true });
+      self.postMessage({
+        type: 'warmup-result',
+        requestId,
+        durationMs: roundDim(performance.now() - startedAt)
+      });
+    } catch (error) {
+      self.postMessage({
+        type: 'warmup-error',
+        requestId,
+        error: {
+          message: error && error.message ? error.message : String(error),
+          stack: error && error.stack ? error.stack : ''
+        }
+      });
+    } finally {
+      restoreOptimizationBenchmarkContext(previousContext);
+    }
+    return;
+  }
+  if (data.type !== 'solve') return;
+  const requestId = data.requestId;
+  const startedAt = performance.now();
+  const previousContext = captureOptimizationBenchmarkContext();
+  try {
+    if (data.context) restoreOptimizationBenchmarkContext(data.context);
+    const kerf = parseDim(data.kerf, 0);
+    let result = tryBuildPreservedLayoutResult(data.items, data.availableSheets, data.existingSheets, kerf, data.options || {});
+    if (!result) {
+      result = optimizeForMultipleSheets(
+        Array.isArray(data.items) ? data.items : [],
+        Array.isArray(data.availableSheets) ? data.availableSheets : [],
+        kerf,
+        data.options || {}
+      );
+    }
+    result = finalizeOptimizationResultForDisplay(result, kerf);
+    self.postMessage({
+      type: 'solve-result',
+      requestId,
+      result,
+      durationMs: roundDim(performance.now() - startedAt)
+    });
+  } catch (error) {
+    self.postMessage({
+      type: 'solve-error',
+      requestId,
+      error: {
+        message: error && error.message ? error.message : String(error),
+        stack: error && error.stack ? error.stack : ''
+      }
+    });
+  } finally {
+    restoreOptimizationBenchmarkContext(previousContext);
+  }
+});
+`;
+}
 
 function getSolverWorkerBootstrapSource() {
   if (solverWorkerCachedBootstrapSource) return solverWorkerCachedBootstrapSource;
@@ -10488,7 +11369,16 @@ function warmFormatkiSolverWorkerBootstrap() {
   }
 }
 
-function scheduleSolverWorkerBootstrapWarmup() { return; }
+function scheduleSolverWorkerBootstrapWarmup() {
+  const warmup = () => {
+    const warmed = warmFormatkiSolverWorkerBootstrap();
+    if (!warmed && !solverWorkerWarmupWarningShown) {
+      solverWorkerWarmupWarningShown = true;
+      try { console.warn('[solver] Nie udało się podgrzać Web Workera; pierwszy rozkrój może użyć fallbacku na głównym wątku.'); } catch (_) {}
+    }
+  };
+  scheduleClientTask(warmup, { timeout: 250 });
+}
 
 function createFormatkiSolverWorker() {
   return new Worker(getSolverWorkerBootstrapUrl(), { name: 'formatki-solver-worker' });
@@ -10577,45 +11467,135 @@ function buildSolverWorkerRequestMessage(requestId, payload) {
   };
 }
 
-async function runOptimizationInWorker(payload) {
-  var fb = window.CutlistFirebase;
-  var token = '';
-  if (fb && typeof fb.getIdToken === 'function') {
-    token = await fb.getIdToken();
+function runOptimizationInWorker(payload) {
+  if (!canUseSolverWorker()) {
+    return Promise.reject(new Error('Web Worker nie jest dostępny w tej przeglądarce.'));
   }
-  if (!token) {
-    var authErr = new Error('Zaloguj się kontem Google, aby obliczyć rozkrój.');
-    authErr.code = 'AUTH_REQUIRED';
-    throw authErr;
+  const pendingWarmup = solverWorkerReusableWarmupPromise;
+  if (pendingWarmup) {
+    return pendingWarmup.then(() => {
+      if (solverWorkerReusableWarmupPromise === pendingWarmup) solverWorkerReusableWarmupPromise = null;
+      return runOptimizationInWorker(payload);
+    });
   }
-  var messagePayload = buildSolverWorkerRequestMessage('srv-' + (++solverWorkerRequestSeq), payload);
-  var res = await fetch('/api/calculate', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': 'Bearer ' + token
-    },
-    body: JSON.stringify({
-      context: messagePayload.context,
-      items: messagePayload.items,
-      availableSheets: messagePayload.availableSheets,
-      existingSheets: messagePayload.existingSheets,
-      kerf: messagePayload.kerf,
-      options: messagePayload.options
-    })
+  const worker = getReusableFormatkiSolverWorker();
+  const isReusableWorker = worker === solverWorkerReusableInstance;
+  if (isReusableWorker) solverWorkerReusableBusy = true;
+  const requestId = `solve-${++solverWorkerRequestSeq}`;
+  const WORKER_TIMEOUT_MS = 180000;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timeoutHandle = null;
+    const settle = (callback, shouldResetWorker = false) => {
+      if (timeoutHandle !== null) { clearTimeout(timeoutHandle); timeoutHandle = null; }
+      if (settled) return;
+      settled = true;
+      if (shouldResetWorker) {
+        resetFormatkiSolverWorkerAfterFailure(worker);
+      } else {
+        cleanupFormatkiSolverWorker(worker);
+      }
+      callback();
+    };
+    timeoutHandle = setTimeout(() => {
+      settle(() => reject(new Error('Obliczenia w tle przekroczyły limit ' + Math.round(WORKER_TIMEOUT_MS / 1000) + 's i zostały przerwane.')), true);
+    }, WORKER_TIMEOUT_MS);
+    worker.onmessage = event => {
+      const data = event && event.data ? event.data : {};
+      if (data.requestId !== requestId) return;
+      if (data.type === 'solve-result') {
+        settle(() => resolve(data.result));
+        return;
+      }
+      const workerError = new Error(data && data.error && data.error.message ? data.error.message : 'Błąd Workera obliczeń.');
+      if (data && data.error && data.error.stack) workerError.stack = data.error.stack;
+      settle(() => reject(workerError), true);
+    };
+    worker.onerror = event => {
+      const message = event && event.message ? event.message : 'Błąd Workera obliczeń.';
+      settle(() => reject(new Error(message)), true);
+    };
+    try {
+      worker.postMessage(buildSolverWorkerRequestMessage(requestId, payload));
+    } catch (error) {
+      settle(() => reject(error), true);
+    }
   });
-  var data = await res.json().catch(function () { return { ok: false, error: 'Błąd odpowiedzi serwera.' }; });
-  if (!res.ok || !data || data.ok !== true) {
-    var apiErr = new Error((data && data.error) || 'Nie udało się obliczyć rozkroju na serwerze.');
-    apiErr.code = (data && data.code) || ('HTTP_' + res.status);
-    apiErr.status = res.status;
-    throw apiErr;
-  }
-  return data.result;
 }
 
 
-async function runOptimizationChunkedFallback() { throw new Error('Silnik optymalizacji działa wyłącznie na serwerze.'); }
+async function runOptimizationChunkedFallback(itemsToPlace, sheetTypes, kerf, options) {
+  panelSawStrict2Stage = true;
+  const fallbackStartedAt = getSolverNowMs();
+  const previousTimingAccumulator = optimizationTimingAccumulator;
+  const fallbackTimingAccumulator = createOptimizationTimingAccumulator();
+  optimizationTimingAccumulator = fallbackTimingAccumulator;
+  const finishChunkedFallback = (result) => {
+    recordOptimizationTiming('runOptimizationChunkedFallback', getSolverNowMs() - fallbackStartedAt);
+    if (result && typeof result === 'object') {
+      result.optimizationTiming = snapshotOptimizationTimingAccumulator(fallbackTimingAccumulator);
+    }
+    return result;
+  };
+  try {
+
+  const sortedSheets = [...sheetTypes].sort((a, b) => (b.w * b.h) - (a.w * a.h));
+  const sortedItems = [...itemsToPlace].sort((a, b) => (b.w * b.h) - (a.w * a.h));
+
+  if (sortedItems.length === 0 || sortedSheets.length === 0) {
+    return finishChunkedFallback(summarizeOptimizationResult({ sheets: [], skipped: sortedItems.length }, sheetTypes.length));
+  }
+
+  const problemSize = sortedItems.length * Math.max(1, sortedSheets.length);
+  const requestedMode = normalizeOptimizationMode(
+    options && (options.mode ?? options.profile ?? options.optimizationMode ?? optimizationMode)
+  );
+  const profile = resolveOptimizationProfile(problemSize, sortedItems.length, sortedSheets.length, requestedMode);
+  setActiveOptimizationProfile(profile);
+
+  const maxVariants = problemSize > 300 ? 1 : (problemSize > 100 ? 2 : 3);
+  const itemVariants = buildItemOrderVariants(sortedItems).slice(0, Math.min(maxVariants, profile.maxItemVariants));
+  const sheetVariants = buildSheetOrderVariants(sortedSheets).slice(0, Math.min(maxVariants, profile.maxSheetVariants));
+  let bestResult = null;
+
+  for (const itemVariant of itemVariants) {
+    await yieldToClient();
+    for (const sheetVariant of sheetVariants) {
+      await yieldToClient();
+      const candidate = runGreedyMultiSheetPass(itemVariant.items, sheetVariant.sheets, kerf);
+      candidate.searchKey = `chunked|${itemVariant.name}|${sheetVariant.name}`;
+      candidate.requestedOptimizationMode = profile.requestedMode;
+      candidate.resolvedOptimizationMode = profile.resolvedMode;
+      candidate.optimizationProfileName = profile.name;
+
+      let normalized = summarizeOptimizationResult(candidate, sheetTypes.length);
+      normalized.searchKey = normalized.searchKey || candidate.searchKey;
+
+      if (panelSawStrict2Stage && normalized.sheets.length >= 2 && sortedItems.length <= 60) {
+        await yieldToClient();
+        normalized = compactStrictMultiSheetSolution(normalized, sortedItems, kerf);
+        normalized.searchKey = normalized.searchKey || candidate.searchKey;
+      }
+
+      bestResult = compareStrict2StageResults(bestResult, normalized);
+    }
+  }
+
+  const finalResult = summarizeOptimizationResult(bestResult || {
+    sheets: [],
+    skipped: sortedItems.length,
+    requestedOptimizationMode: profile.requestedMode,
+    resolvedOptimizationMode: profile.resolvedMode,
+    optimizationProfileName: profile.name
+  }, sheetTypes.length);
+  finalResult.requestedOptimizationMode = finalResult.requestedOptimizationMode || profile.requestedMode;
+  finalResult.resolvedOptimizationMode = finalResult.resolvedOptimizationMode || profile.resolvedMode;
+  finalResult.optimizationProfileName = finalResult.optimizationProfileName || profile.name;
+  return finishChunkedFallback(finalResult);
+  } finally {
+    optimizationTimingAccumulator = previousTimingAccumulator;
+  }
+}
 
 function blurActiveEditableElement() {
   const activeElement = document.activeElement;
@@ -10836,21 +11816,23 @@ async function calculate(options = {}){
       });
       workerSolveDurationMs = roundDim(getSolverNowMs() - calculationStartedAt);
       console.info(`[solver] Worker zakończył obliczenia w ${workerSolveDurationMs} ms.`);
-    } catch (serverError) {
+    } catch (workerError) {
       if (runToken !== calculateRunToken) return;
-      if (serverError && (serverError.code === 'AUTH_REQUIRED' || serverError.code === 'INVALID_TOKEN' || serverError.code === 'ACCESS_DENIED')) {
-        if (typeof window.openAccountModal === 'function') {
-          window.openAccountModal('login');
-        }
-        if (typeof window.showBillingNotice === 'function') {
-          window.showBillingNotice(serverError.message);
-        } else {
-          alert(serverError.message);
-        }
-        return;
+      workerSolveDurationMs = roundDim(getSolverNowMs() - calculationStartedAt);
+      solverPath = 'fallback';
+      console.warn(`[solver] Worker niedostępny po ${workerSolveDurationMs} ms, przechodzę do fallbacku.`, workerError);
+      await new Promise(r => setTimeout(r, 16));
+      if (runToken !== calculateRunToken) return;
+      const fallbackStartedAt = getSolverNowMs();
+      result = tryBuildPreservedLayoutResult(items, availableSheets, sheets, kerf, solverOptions);
+      fallbackPhase = result ? 'preserved-layout' : 'chunked-fallback';
+      if (!result) {
+        result = await runOptimizationChunkedFallback(items, availableSheets, kerf, solverOptions);
       }
-      alert((serverError && serverError.message) || 'Nie udało się obliczyć rozkroju na serwerze.');
-      return;
+      if (runToken !== calculateRunToken) return;
+      result = finalizeOptimizationResultForDisplay(result, kerf);
+      fallbackSolveDurationMs = roundDim(getSolverNowMs() - fallbackStartedAt);
+      console.info(`[solver] Fallback (${fallbackPhase}) zakończył obliczenia w ${fallbackSolveDurationMs} ms.`);
     }
     if (runToken !== calculateRunToken) return;
     result = normalizeResultSkippedCount(result);
@@ -11871,7 +12853,187 @@ function localImproveStrictMultiSheetSolution(baseResult, allItems, allSheetType
 }
 
 // NOWE: Główna funkcja optymalizacji dla wielu płyt o różnych wymiarach
-function optimizeForMultipleSheets() { throw new Error('Silnik optymalizacji działa wyłącznie na serwerze.'); }
+function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {}) {
+  const optimizeStartedAt = getSolverNowMs();
+  const previousTimingAccumulator = optimizationTimingAccumulator;
+  const rootTimingAccumulator = createOptimizationTimingAccumulator();
+  optimizationTimingAccumulator = rootTimingAccumulator;
+  try {
+
+  const sortedSheets = [...sheetTypes].sort((a, b) => (b.w * b.h) - (a.w * a.h));
+  const sortedItems = [...itemsToPlace].sort((a, b) => (b.w * b.h) - (a.w * a.h));
+  const silent = !!(options && options.silent);
+
+  if (sortedItems.length === 0 || sortedSheets.length === 0) {
+    const emptyResult = summarizeOptimizationResult({
+      sheets: [],
+      skipped: sortedItems.length
+    }, sheetTypes.length);
+    recordOptimizationTiming('optimizeForMultipleSheets', getSolverNowMs() - optimizeStartedAt);
+    emptyResult.optimizationTiming = snapshotOptimizationTimingAccumulator(rootTimingAccumulator);
+    return emptyResult;
+  }
+
+  const problemSize = sortedItems.length * Math.max(1, sortedSheets.length);
+  const requestedMode = normalizeOptimizationMode(options && (options.mode ?? options.profile ?? options.optimizationMode ?? optimizationMode));
+  const profile = resolveOptimizationProfile(problemSize, sortedItems.length, sortedSheets.length, requestedMode);
+  setActiveOptimizationProfile(profile);
+  const explicitDeepMode = requestedMode === 'deep';
+  const adaptiveMediumProblem = problemSize >= (explicitDeepMode ? 180 : 140)
+    || sortedItems.length >= (explicitDeepMode ? 40 : 32)
+    || sortedSheets.length >= (explicitDeepMode ? 6 : 5);
+  const adaptiveLargeProblem = problemSize >= (explicitDeepMode ? 320 : 220)
+    || sortedItems.length >= (explicitDeepMode ? 72 : 48)
+    || sortedSheets.length >= (explicitDeepMode ? 10 : 8);
+  const adaptiveHugeProblem = problemSize >= (explicitDeepMode ? 700 : 460)
+    || sortedItems.length >= (explicitDeepMode ? 120 : 84)
+    || sortedSheets.length >= (explicitDeepMode ? 18 : 14);
+
+  const target = getOptimizationTarget();
+  const wasteTarget = target === 'waste';
+  const sheetsTarget = target === 'sheets';
+  const productionTarget = target === 'production';
+  const remnantsTarget = target === 'remnants';
+  const wasteSearchProfile = OPTIMIZATION_PROFILE_PRESETS.deep;
+  const variantBiasEnabled = explicitDeepMode;
+  let maxItemVariants = Math.min(8, profile.maxItemVariants + (variantBiasEnabled ? (wasteTarget ? 2 : ((remnantsTarget || productionTarget) ? 1 : 0)) : 0));
+  let maxSheetVariants = Math.min(6, profile.maxSheetVariants + (variantBiasEnabled ? ((wasteTarget || sheetsTarget || productionTarget) ? 1 : 0) : 0));
+  if (adaptiveMediumProblem) {
+    maxItemVariants = Math.max(1, Math.min(maxItemVariants, adaptiveLargeProblem ? (adaptiveHugeProblem ? 1 : 2) : 3));
+    maxSheetVariants = Math.max(1, Math.min(maxSheetVariants, adaptiveLargeProblem ? (adaptiveHugeProblem ? 1 : 2) : 2));
+  }
+  if (adaptiveLargeProblem) {
+    maxItemVariants = Math.max(1, Math.min(maxItemVariants, adaptiveHugeProblem ? 1 : 2));
+    maxSheetVariants = Math.max(1, Math.min(maxSheetVariants, adaptiveHugeProblem ? 1 : 2));
+  }
+  const useDeepImprovementLimits = explicitDeepMode && (wasteTarget || remnantsTarget || productionTarget);
+  const strictLocalProblemLimit = useDeepImprovementLimits ? Math.max(profile.localSearchMaxProblemSize, wasteSearchProfile.localSearchMaxProblemSize) : profile.localSearchMaxProblemSize;
+  const strictLocalItemLimit = useDeepImprovementLimits ? Math.max(profile.localSearchMaxItems, wasteSearchProfile.localSearchMaxItems) : profile.localSearchMaxItems;
+  const strictClusterProblemLimit = useDeepImprovementLimits ? Math.max(profile.clusterRepackMaxProblemSize, wasteSearchProfile.clusterRepackMaxProblemSize) : profile.clusterRepackMaxProblemSize;
+  const strictClusterItemLimit = useDeepImprovementLimits ? Math.max(profile.clusterRepackMaxItems, wasteSearchProfile.clusterRepackMaxItems) : profile.clusterRepackMaxItems;
+  const allowStrictCompaction = panelSawStrict2Stage && !adaptiveLargeProblem && sortedItems.length <= 90 && sortedSheets.length <= 10;
+  const enableStrictLocalSearch = panelSawStrict2Stage && !adaptiveLargeProblem && !adaptiveHugeProblem && (profile.enableLocalSearch || wasteTarget || remnantsTarget || productionTarget) && problemSize <= strictLocalProblemLimit && sortedItems.length <= strictLocalItemLimit;
+  const enableStrictClusterRepack = panelSawStrict2Stage && !adaptiveLargeProblem && !adaptiveHugeProblem && (profile.enableClusterRepack || wasteTarget || remnantsTarget || productionTarget) && problemSize <= strictClusterProblemLimit && sortedItems.length <= strictClusterItemLimit;
+  const itemVariants = buildItemOrderVariants(sortedItems).slice(0, maxItemVariants);
+  const sheetVariants = buildSheetOrderVariants(sortedSheets).slice(0, maxSheetVariants);
+  let bestResult = null;
+  const evaluatedCandidates = [];
+  const optimizationBudgetMs = explicitDeepMode ? 150000 : (profile.resolvedMode === 'fast' ? 20000 : 45000);
+  const optimizationDeadlineMs = optimizeStartedAt + optimizationBudgetMs;
+  let optimizationTimeBudgetReached = false;
+
+  if (!silent && adaptiveLargeProblem) {
+    console.log('Aktywny bezpiecznik wydajności: ograniczam warianty i ciężkie poprawki lokalne dla większego zlecenia.');
+  }
+
+  for (const itemVariant of itemVariants) {
+    if (bestResult && isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
+      optimizationTimeBudgetReached = true;
+      break;
+    }
+    for (const sheetVariant of sheetVariants) {
+      if (bestResult && isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
+        optimizationTimeBudgetReached = true;
+        break;
+      }
+      const candidate = runGreedyMultiSheetPass(itemVariant.items, sheetVariant.sheets, kerf);
+      candidate.searchKey = `${itemVariant.name}|${sheetVariant.name}`;
+      candidate.requestedOptimizationMode = profile.requestedMode;
+      candidate.resolvedOptimizationMode = profile.resolvedMode;
+      candidate.optimizationProfileName = profile.name;
+
+      let normalized = summarizeOptimizationResult(candidate, sheetTypes.length);
+      normalized.searchKey = normalized.searchKey || candidate.searchKey;
+
+      evaluatedCandidates.push(normalized);
+      bestResult = compareStrict2StageResults(bestResult, normalized);
+      if (bestResult && isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
+        optimizationTimeBudgetReached = true;
+        break;
+      }
+    }
+    if (optimizationTimeBudgetReached) break;
+  }
+
+  if (!optimizationTimeBudgetReached && panelSawStrict2Stage && evaluatedCandidates.length > 0 && (allowStrictCompaction || enableStrictLocalSearch || enableStrictClusterRepack)) {
+    const rankedCandidates = evaluatedCandidates.slice().sort((a, b) => {
+      const preferred = compareStrict2StageResults(a, b);
+      return preferred === a ? -1 : (preferred === b ? 1 : 0);
+    });
+    const improvementCandidateLimit = explicitDeepMode ? 3 : (profile.resolvedMode === 'fast' ? 1 : 2);
+    const improvementCandidates = rankedCandidates.slice(0, Math.min(improvementCandidateLimit, rankedCandidates.length));
+    for (const baseCandidate of improvementCandidates) {
+      if (bestResult && isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
+        optimizationTimeBudgetReached = true;
+        break;
+      }
+      let improved = baseCandidate;
+      const baseSearchKey = baseCandidate && baseCandidate.searchKey ? baseCandidate.searchKey : '';
+
+      if (allowStrictCompaction && improved && Array.isArray(improved.sheets) && improved.sheets.length >= 2) {
+        improved = compactStrictMultiSheetSolution(improved, sortedItems, kerf);
+        improved.searchKey = improved.searchKey || baseSearchKey;
+      }
+
+      if (improved && Array.isArray(improved.sheets) && improved.sheets.length >= 2 && (enableStrictLocalSearch || enableStrictClusterRepack)) {
+        if (bestResult && isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
+          optimizationTimeBudgetReached = true;
+          break;
+        }
+        improved = localImproveStrictMultiSheetSolution(improved, sortedItems, sortedSheets, kerf, {
+          ...(options || {}),
+          enableLocalSearch: enableStrictLocalSearch,
+          enableClusterRepack: enableStrictClusterRepack,
+          localSearchRounds: (useDeepImprovementLimits && (wasteTarget || productionTarget)) ? (profile.localSearchRounds + 1) : profile.localSearchRounds,
+          clusterOnlyRounds: (useDeepImprovementLimits && (wasteTarget || productionTarget)) ? (profile.clusterOnlyRounds + 1) : profile.clusterOnlyRounds,
+          timeBudgetDeadlineMs: optimizationDeadlineMs
+        });
+        improved.searchKey = improved.searchKey || baseSearchKey;
+      }
+
+      bestResult = compareStrict2StageResults(bestResult, improved);
+      if (bestResult && isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
+        optimizationTimeBudgetReached = true;
+        break;
+      }
+    }
+  }
+
+  const finalResult = summarizeOptimizationResult(bestResult || {
+    sheets: [],
+    skipped: sortedItems.length,
+    searchKey: 'empty',
+    requestedOptimizationMode: profile.requestedMode,
+    resolvedOptimizationMode: profile.resolvedMode,
+    optimizationProfileName: profile.name
+  }, sheetTypes.length);
+  finalResult.requestedOptimizationMode = finalResult.requestedOptimizationMode || profile.requestedMode;
+  finalResult.resolvedOptimizationMode = finalResult.resolvedOptimizationMode || profile.resolvedMode;
+  finalResult.optimizationProfileName = finalResult.optimizationProfileName || profile.name;
+  if (optimizationTimeBudgetReached) {
+    finalResult.optimizationTimeBudgetReached = true;
+    finalResult.optimizationTimeBudgetMs = optimizationBudgetMs;
+  }
+  recordOptimizationTiming('optimizeForMultipleSheets', getSolverNowMs() - optimizeStartedAt);
+  finalResult.optimizationTiming = snapshotOptimizationTimingAccumulator(rootTimingAccumulator);
+
+  if (!silent) {
+    console.log(`Wynik: ${finalResult.usedSheetsCount} płyt, ${finalResult.skipped} pominiętych, wykorzystanie: ${finalResult.utilization}%`);
+    try {
+      const profileLabel = finalResult.requestedOptimizationMode !== finalResult.resolvedOptimizationMode
+        ? `${finalResult.requestedOptimizationMode}→${finalResult.resolvedOptimizationMode}`
+        : `${finalResult.resolvedOptimizationMode}`;
+      if (profileLabel) console.log(`Profil optymalizacji: ${profileLabel}`);
+      if (finalResult.searchKey) console.log(`Wybrany przebieg optymalizacji: ${finalResult.searchKey}`);
+      if (finalResult.optimizationTiming) console.log('Timingi optymalizacji:', finalResult.optimizationTiming);
+    } catch (_) {}
+  }
+
+  return finalResult;
+  } finally {
+    optimizationTimingAccumulator = previousTimingAccumulator;
+  }
+}
 
 // NOWE: Funkcje do sugerowania płyt
 function showSuggestedSheet(skippedCount) {
@@ -12681,9 +13843,191 @@ function captureCurrentOptimizationBenchmarkCase(name = 'Current project snapsho
   };
 }
 
-function runOptimizationBenchmarkCase() { return null; }
+function runOptimizationBenchmarkCase(benchmarkCaseInput, options = {}) {
+  const benchmarkCase = typeof benchmarkCaseInput === 'string'
+    ? findOptimizationBenchmarkCase(benchmarkCaseInput)
+    : cloneOptimizationBenchmarkCase(benchmarkCaseInput, 0);
+  if (!benchmarkCase) return null;
 
-function runOptimizationRegressionSuite() { return null; }
+  const repeatCount = Math.max(1, Math.min(10, Math.round(Number(options && options.runs) || 1)));
+  const modeList = normalizeBenchmarkModes((options && options.modes) || OPTIMIZATION_BENCHMARK_DEFAULT_MODES);
+  const requestedCompareProfile = normalizeOptimizationMode(options && options.compareProfileName);
+  const compareProfileName = OPTIMIZATION_PROFILE_PRESETS[requestedCompareProfile] ? requestedCompareProfile : 'standard';
+  const shouldLog = !(options && options.log === false);
+  const includeResults = !!(options && options.includeResults);
+  const fallbackKerf = parseDim(el('kerf')?.value, 0);
+  const kerf = parseDim(
+    Object.prototype.hasOwnProperty.call(options || {}, 'kerf')
+      ? options.kerf
+      : (Object.prototype.hasOwnProperty.call(benchmarkCase.settings || {}, 'kerf') ? benchmarkCase.settings.kerf : fallbackKerf),
+    fallbackKerf
+  );
+
+  const itemCount = (benchmarkCase.itemGroups || []).reduce((sum, group) => sum + Math.max(1, Math.round(Number(group && group.qty) || 1)), 0);
+  const sheetPoolCount = (benchmarkCase.sheets || []).reduce((sum, sheet) => sum + Math.max(1, Math.round(Number(sheet && sheet.qty) || 1)), 0);
+  const problemSize = itemCount * Math.max(1, sheetPoolCount);
+  const relationDefs = benchmarkCase.relations == null ? OPTIMIZATION_BENCHMARK_DEFAULT_RELATIONS : benchmarkCase.relations;
+
+  const payload = withOptimizationBenchmarkContext(benchmarkCase.settings, () => {
+    const entries = [];
+
+    for (const mode of modeList) {
+      const timings = [];
+      let lastResult = null;
+
+      for (let i = 0; i < repeatCount; i++) {
+        const runItems = expandOptimizationBenchmarkItems(benchmarkCase.itemGroups);
+        const runSheets = expandOptimizationBenchmarkSheets(benchmarkCase.sheets);
+        const startedAt = performance.now();
+        lastResult = optimizeForMultipleSheets(runItems, runSheets, kerf, { mode, silent: true });
+        timings.push(performance.now() - startedAt);
+      }
+
+      const totalMs = timings.reduce((sum, value) => sum + value, 0);
+      const metrics = buildOptimizationBenchmarkMetrics(lastResult, kerf);
+      const expectations = getOptimizationBenchmarkExpectations(benchmarkCase, mode);
+      const expectationEvaluation = evaluateOptimizationBenchmarkExpectations(metrics, expectations);
+
+      entries.push({
+        requestedMode: mode,
+        resolvedMode: metrics.resolvedOptimizationMode || '',
+        minMs: roundDim(Math.min(...timings)),
+        avgMs: roundDim(totalMs / timings.length),
+        maxMs: roundDim(Math.max(...timings)),
+        metrics,
+        expectations,
+        checks: expectationEvaluation.checks,
+        failedCheckCount: expectationEvaluation.checks.filter(check => !check.passed).length,
+        passedExpectations: expectationEvaluation.passed,
+        result: lastResult
+      });
+    }
+
+    const entriesByMode = {};
+    entries.forEach(entry => { entriesByMode[entry.requestedMode] = entry; });
+
+    const bestQualityEntry = selectBestOptimizationBenchmarkEntry(entries, compareProfileName);
+    let fastestEntry = entries[0] || null;
+    for (const entry of entries) {
+      if (!fastestEntry || entry.avgMs < fastestEntry.avgMs) fastestEntry = entry;
+    }
+
+    const relationChecks = (relationDefs || []).map(relation => evaluateOptimizationBenchmarkRelation(relation, entriesByMode, compareProfileName));
+    const failedExpectationCount = entries.reduce((sum, entry) => sum + entry.failedCheckCount, 0);
+    const failedRelationCount = relationChecks.filter(check => !check.passed && !check.skipped).length;
+
+    return {
+      id: benchmarkCase.id,
+      name: benchmarkCase.name,
+      description: benchmarkCase.description,
+      runs: repeatCount,
+      compareProfileName,
+      kerf,
+      itemCount,
+      sheetPoolCount,
+      problemSize,
+      bestQualityMode: bestQualityEntry ? bestQualityEntry.requestedMode : '',
+      fastestMode: fastestEntry ? fastestEntry.requestedMode : '',
+      failedExpectationCount,
+      failedRelationCount,
+      totalFailedChecks: failedExpectationCount + failedRelationCount,
+      passed: failedExpectationCount + failedRelationCount === 0,
+      relationChecks,
+      profiles: entries.map(entry => {
+        const profilePayload = {
+          requestedMode: entry.requestedMode,
+          resolvedMode: entry.resolvedMode,
+          minMs: entry.minMs,
+          avgMs: entry.avgMs,
+          maxMs: entry.maxMs,
+          metrics: entry.metrics,
+          expectations: entry.expectations,
+          checks: entry.checks,
+          failedCheckCount: entry.failedCheckCount,
+          passedExpectations: entry.passedExpectations,
+          isBestQuality: !!(bestQualityEntry && bestQualityEntry.requestedMode === entry.requestedMode),
+          isFastest: !!(fastestEntry && fastestEntry.requestedMode === entry.requestedMode)
+        };
+        if (includeResults) profilePayload.result = entry.result;
+        return profilePayload;
+      })
+    };
+  });
+
+  if (shouldLog) {
+    try { console.log('Optimizer regression case', payload); } catch (_) {}
+  }
+  return payload;
+}
+
+function runOptimizationRegressionSuite(options = {}) {
+  const repeatCount = Math.max(1, Math.min(10, Math.round(Number(options && options.runs) || 1)));
+  const modeList = normalizeBenchmarkModes((options && options.modes) || OPTIMIZATION_BENCHMARK_DEFAULT_MODES);
+  const requestedCompareProfile = normalizeOptimizationMode(options && options.compareProfileName);
+  const compareProfileName = OPTIMIZATION_PROFILE_PRESETS[requestedCompareProfile] ? requestedCompareProfile : 'standard';
+  const includeResults = !!(options && options.includeResults);
+  const benchmarkCases = normalizeOptimizationBenchmarkCases(options && options.cases);
+  const caseReports = benchmarkCases.map(benchmarkCase => runOptimizationBenchmarkCase(benchmarkCase, {
+    runs: repeatCount,
+    modes: modeList,
+    compareProfileName,
+    includeResults,
+    log: false
+  })).filter(Boolean);
+
+  const modeStatsMap = new Map();
+  for (const mode of modeList) {
+    modeStatsMap.set(mode, {
+      requestedMode: mode,
+      caseCount: 0,
+      totalAvgMs: 0,
+      bestQualityWins: 0,
+      fastestWins: 0,
+      failedCheckCount: 0,
+      validationFailureCases: 0
+    });
+  }
+
+  for (const caseReport of caseReports) {
+    for (const profile of caseReport.profiles || []) {
+      const bucket = modeStatsMap.get(profile.requestedMode);
+      if (!bucket) continue;
+      bucket.caseCount += 1;
+      bucket.totalAvgMs += Number(profile.avgMs) || 0;
+      bucket.failedCheckCount += Number(profile.failedCheckCount) || 0;
+      if (profile.isBestQuality) bucket.bestQualityWins += 1;
+      if (profile.isFastest) bucket.fastestWins += 1;
+      if ((profile.metrics && profile.metrics.validationErrors) > 0) bucket.validationFailureCases += 1;
+    }
+  }
+
+  const failedCases = caseReports.filter(caseReport => !caseReport.passed);
+  const payload = {
+    runs: repeatCount,
+    modes: modeList,
+    compareProfileName,
+    caseCount: caseReports.length,
+    passedCaseCount: caseReports.length - failedCases.length,
+    failedCaseCount: failedCases.length,
+    failedCaseIds: failedCases.map(caseReport => caseReport.id),
+    totalFailedChecks: caseReports.reduce((sum, caseReport) => sum + (caseReport.totalFailedChecks || 0), 0),
+    totalExpectationFailures: caseReports.reduce((sum, caseReport) => sum + (caseReport.failedExpectationCount || 0), 0),
+    totalRelationFailures: caseReports.reduce((sum, caseReport) => sum + (caseReport.failedRelationCount || 0), 0),
+    modeStats: Array.from(modeStatsMap.values()).map(bucket => ({
+      requestedMode: bucket.requestedMode,
+      caseCount: bucket.caseCount,
+      avgMs: bucket.caseCount > 0 ? roundDim(bucket.totalAvgMs / bucket.caseCount) : 0,
+      bestQualityWins: bucket.bestQualityWins,
+      fastestWins: bucket.fastestWins,
+      failedCheckCount: bucket.failedCheckCount,
+      validationFailureCases: bucket.validationFailureCases
+    })),
+    cases: caseReports
+  };
+
+  try { console.log('Optimizer regression suite', payload); } catch (_) {}
+  return payload;
+}
 
 function runCurrentOptimizationRegressionSuite(runs = 2, modes = OPTIMIZATION_BENCHMARK_DEFAULT_MODES, name = 'Current project snapshot') {
   return runOptimizationRegressionSuite({
@@ -16276,6 +17620,34 @@ function initializeApplication() {
 
 document.addEventListener('DOMContentLoaded', initializeApplication);
 
+window._debug = {
+  get itemGroups() { return itemGroups; },
+  get items() { return items; },
+  get sheets() { return sheets; },
+  get availableSheets() { return availableSheets; },
+  get optimizationMode() { return getOptimizationMode(); },
+  get optimizationBenchmarkCases() { return getOptimizationBenchmarkCases(); },
+  optimizationProfiles: OPTIMIZATION_PROFILE_PRESETS,
+  optimizedMultiStrategy,
+  optimizeForMultipleSheets,
+  summarizeOptimizationResult,
+  buildOptimizationDebugSummary,
+  getOptimizationMode,
+  setOptimizationMode,
+  resolveOptimizationProfile,
+  describeCurrentOptimizationProfile,
+  benchmarkCurrentOptimization,
+  benchmarkOptimizationProfiles,
+  listBenchmarkCases: listOptimizationBenchmarkCases,
+  getBenchmarkCase: findOptimizationBenchmarkCase,
+  cloneBenchmarkCase: cloneOptimizationBenchmarkCase,
+  captureCurrentBenchmarkCase: captureCurrentOptimizationBenchmarkCase,
+  runBenchmarkCase: runOptimizationBenchmarkCase,
+  runBenchmarkSuite: runOptimizationRegressionSuite,
+  runCurrentBenchmarkSuite: runCurrentOptimizationRegressionSuite
+};
+
+
 // Zamknij panel opcji formatki po kliknięciu poza nim
 function closeItemOptionsAndRenderRows() {
   closeAllItemOptionEditors();
@@ -16306,7 +17678,13 @@ document.addEventListener('keydown', handleDocumentKeyDownForItemOptions, false)
 (function initCutlistProBridge_() {
   if (typeof window === 'undefined') return;
 
-  // Silnik rozkroju działa wyłącznie na serwerze (POST /api/calculate).
+  // Wstępne pobranie kodu silnika do Web Workera (niezależnie od <script src>)
+  try {
+    fetch('js/optimizer-engine.js', { cache: 'force-cache' })
+      .then(function (r) { return r.ok ? r.text() : ''; })
+      .then(function (src) { if (src) window.__optimizerEngineSource = src; })
+      .catch(function () {});
+  } catch (_) {}
 
   window.hasValidCalculationInputsForGate = function () {
     try {

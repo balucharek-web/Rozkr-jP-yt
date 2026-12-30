@@ -130,7 +130,7 @@
         <h3>8. Dostęp i konto Google</h3>
         <p>Aplikacja działa w trybie zamkniętym dla uprawnionych użytkowników. Zaloguj się przyciskiem <span class="help-label">Zaloguj się</span> swoim kontem Google — jeśli Twój adres e-mail został dodany przez administratora, obliczenia rozkroju i synchronizacja projektów w chmurze zostaną od razu odblokowane.</p>
         <ul class="help-list">
-          <li>Silnik obliczeniowy działa bezpiecznie na serwerze — przeglądarka wysyła wyłącznie wymiary płyt i formatek.</li>
+          <li>Silnik obliczeniowy działa bezpośrednio w przeglądarce (Web Worker) — bez konieczności wysyłania wymiarów na serwer.</li>
           <li>Twoje projekty są zapisywane lokalnie i synchronizowane z dedykowaną bazą Firebase.</li>
         </ul>
       </div>
@@ -215,7 +215,7 @@
         <h3>8. Skarga do organu nadzorczego</h3>
         <p>Jeżeli użytkownik uzna, że dane są przetwarzane niezgodnie z RODO, może wnieść skargę do Prezesa Urzędu Ochrony Danych Osobowych.</p>
       </section>
-      <div class="privacy-modal-note"><strong>Projekty i pamięć lokalna / chmura:</strong> listy formatek, materiały i projekty są zapisywane lokalnie w przeglądarce (<code>localStorage</code>) oraz synchronizowane z dedykowaną bazą <strong>Google Firebase (Cloud Firestore)</strong> po zalogowaniu kontem Google. Obliczenia rozkroju wykonywane są wyłącznie na chronionym serwerze aplikacji.</div>
+      <div class="privacy-modal-note"><strong>Projekty i pamięć lokalna / chmura:</strong> listy formatek, materiały i projekty są zapisywane lokalnie w przeglądarce (<code>localStorage</code>) oraz synchronizowane z dedykowaną bazą <strong>Google Firebase (Cloud Firestore)</strong> po zalogowaniu kontem Google. Obliczenia rozkroju wykonywane są lokalnie w przeglądarce użytkownika.</div>
     </div>
   </section>
 </div>

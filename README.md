@@ -1,12 +1,12 @@
 # Rozkrój Pro — Konfigurator Rozkroju Płyt
 
-Zamknięta (invite-only) aplikacja webowa do optymalizacji rozkroju płyt meblowych (plan cięć **strict 2-stage** pod piłę panelową) z **chronionym silnikiem obliczeniowym działającym wyłącznie po stronie serwera**.
+Aplikacja webowa do optymalizacji rozkroju płyt meblowych (plan cięć **strict 2-stage** pod piłę panelową) z pełnym kodem silnika rozkroju działającym **bezpośrednio w przeglądarce** (Web Worker).
 
-## Architektura bezpieczeństwa
-- **Chroniony silnik rozkroju:** cały algorytm (`server/engine/optimizer-engine.js`) znajduje się wyłącznie na serwerze i uruchamiany jest w izolowanym wątku `worker_threads` przez `server/solver.ts`. Przeglądarka nigdy nie otrzymuje kodu algorytmu.
-- **Autoryzacja i biała lista:** endpoint `POST /api/calculate` wymaga zweryfikowanego kryptograficznie tokenu **Firebase ID Token** (RS256) oraz obecności adresu e-mail na białej liście `allowedUsers` w Cloud Firestore (konto administratora `baluch.arek@gmail.com` ma dostęp automatycznie).
-- **Brak płatności Stripe:** wszystkie moduły płatności, pakietów i zamówień zostały usunięte.
+## Architektura
+- **Silnik rozkroju w przeglądarce:** cały algorytm znajduje się jawnie w `public/js/optimizer-engine.js` i wykonuje obliczenia lokalnie w przeglądarce użytkownika za pomocą Web Workera.
+- **Logowanie Google i biała lista:** dostęp do aplikacji oraz synchronizacja projektów opierają się na **Firebase Authentication** i **Cloud Firestore** (`allowedUsers`).
 - **Panel administratora (`/admin`):** logowanie przez Google (`baluch.arek@gmail.com`) do dodawania, blokowania i usuwania uprawnionych adresów e-mail oraz podglądu wiadomości kontaktowych.
+- **Brak płatności Stripe i brak Google Cloud Run:** zbudowany folder `dist/` może być hostowany na dowolnym hostingu statycznym (np. GitHub Pages, Firebase Hosting).
 
 ## Firebase (dedykowany projekt)
 - **ID projektu:** `rich-crossing-v8spf`
@@ -26,15 +26,12 @@ Zamknięta (invite-only) aplikacja webowa do optymalizacji rozkroju płyt meblow
 ## Uruchomienie lokalne
 ```bash
 npm install
-cp .env.example .env
 npm run dev
 ```
 
-Budowanie i start produkcyjny:
+Budowanie wersji statycznej (`dist/`):
 ```bash
 npm run build
-npm start
 ```
 
-## Uwaga o hostingu
-Ponieważ silnik rozkroju działa na serwerze (`POST /api/calculate`), repozytorium **rozkrojPro** należy utrzymywać jako **prywatne** i wdrażać na platformie obsługującej Node.js (np. Cloud Run, Railway, Render), a nie na samym GitHub Pages.
+Po publikacji na własnej domenie (np. GitHub Pages lub Firebase Hosting) dodaj ją w konsoli Firebase (**Authentication → Settings → Authorized domains**), aby działało logowanie Google.
