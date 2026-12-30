@@ -25,17 +25,24 @@ html,body{height:100%;min-height:100%}
 .cut-step.is-hovered::before,.cut-step.is-selected::before{opacity:1}
 .cut-step.is-selected{border-color:rgba(90,156,24,0.44);box-shadow:0 10px 22px rgba(90,156,24,0.16),inset 0 0 0 1px rgba(90,156,24,0.12)}
 .cut-step-no{width:22px;height:22px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;font-weight:700;font-size:11px;background:rgba(15,23,42,0.10);color:#fff;flex:0 0 auto}
+.cut-step-s0 .cut-step-no{background:#64748b}
 .cut-step-s1 .cut-step-no{background:#3b82f6}
 .cut-step-s2 .cut-step-no{background:#f59e0b}
 .cut-step-s3 .cut-step-no{background:#10b981}
-.cut-step-badge{display:inline-flex;align-items:center;font-size:9px;font-weight:700;padding:1px 5px;border-radius:4px;margin-left:2px;letter-spacing:.03em}
+.cut-step-s4 .cut-step-no,.cut-step-s5 .cut-step-no{background:#8b5cf6}
+.cut-step-badge{display:inline-flex;align-items:center;font-size:9px;font-weight:700;padding:1px 5px;border-radius:4px;margin-left:2px;letter-spacing:.03em;flex:0 0 auto}
+.cut-step-s0 .cut-step-badge{background:rgba(100,116,139,0.14);color:#475569}
 .cut-step-s1 .cut-step-badge{background:rgba(59,130,246,0.12);color:#1d4ed8}
 .cut-step-s2 .cut-step-badge{background:rgba(245,158,11,0.12);color:#b45309}
 .cut-step-s3 .cut-step-badge{background:rgba(16,185,129,0.12);color:#047857}
-.cut-step-main{color:#0f172a;font-size:11.5px;font-weight:600}
+.cut-step-s4 .cut-step-badge,.cut-step-s5 .cut-step-badge{background:rgba(139,92,246,0.12);color:#6d28d9}
+.cut-step-info{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1 1 auto}
+.cut-step-main{color:#0f172a;font-size:11.5px;font-weight:600;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cut-step-sub{color:#64748b;font-size:10px;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cut-step.is-hovered .cut-step-main,.cut-step.is-selected .cut-step-main{color:#14532d}
+.cut-step.is-hovered .cut-step-sub,.cut-step.is-selected .cut-step-sub{color:#166534}
 .cut-step-dir{font-size:10px;color:#64748b;margin-left:2px}
-.cut-step-len{margin-left:auto;color:#64748b;font-size:11px}
+.cut-step-len{margin-left:auto;color:#64748b;font-size:11px;white-space:nowrap;flex:0 0 auto}
 .cut-step.is-hovered .cut-step-len,.cut-step.is-selected .cut-step-len{color:#166534}
 svg, svg *{
   -webkit-user-select:none;
@@ -74,22 +81,28 @@ svg text{
     }
   }
   
-  @media(min-width: 768px) and (max-width: 1100px){
-  .container {
-    grid-template-columns: 1fr;
+  @media(min-width: 768px) and (max-width: 899px){
+    .container {
+      grid-template-columns: 1fr;
     }
-  .panel-left { order: 2; }
-  .panel-right { order: 1; }
-  .panel-cut-sidebar { order: 1; }
-}
+    .panel-left { order: 1; }
+    .panel-right { order: 2; }
+  }
+
+  @media(min-width: 900px) and (max-width: 1100px){
+    .container {
+      grid-template-columns: clamp(290px, 34vw, 350px) minmax(0, 1fr);
+    }
+    .panel-left { order: 1; }
+    .panel-right { order: 2; }
+  }
 
 @media(max-width:480px){
   .header h1 { font-size:16px; }
   .header-subtitle { font-size:12px; }
-  input, select { font-size:13px; padding:6px; }
-  .btn { font-size:12px; padding:6px 10px; }
-  .card { padding:8px; }
-  .canvas-container { padding:4px; }
+  input, select { font-size:16px; padding:8px 10px; }
+  .btn { font-size:13px; padding:8px 12px; }
+  .canvas-container { padding:6px; }
   .grid-2, .grid-3 { grid-template-columns:1fr; }
   .badge { font-size:12px; }
 }
@@ -293,7 +306,7 @@ input[type="number"], input[type="text"], select{width:100%;padding:8px 12px;bor
 .panel-left .sheet-grain-inline{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .panel-left .sheet-dims-status{margin-left:auto;font-size:12px;color:var(--muted);line-height:1.2}
 .panel-left .panel-left-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}
-.panel-left .compact-inline-fields{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:10px}
+.panel-left .compact-inline-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:10px}
 .panel-left .compact-inline-field{min-width:0}
 .panel-left .compact-inline-field label{font-size:11px;margin-bottom:4px}
 .panel-left .compact-inline-input{padding:6px 8px;height:30px;font-size:12px}
@@ -994,8 +1007,528 @@ body.printing #printArea { display: block; }
   .pro-trim-toggle-wrap{grid-column:1 / -1;}
   .pro-trim-grid{grid-template-columns:1fr 1fr;}
 }
+.pro-csv-table-wrap{
+  overflow-x:auto;
+  -webkit-overflow-scrolling:touch;
+}
 .preview-actions-grid{
   display:grid;
   grid-template-columns:repeat(auto-fit,minmax(92px,1fr));
   gap:8px;
+}
+
+/* ── Optymalizacja mobilna (bez wpływu na widok desktopowy) ──────────────── */
+@media (max-width: 768px){
+  .header{
+    padding:calc(12px + env(safe-area-inset-top, 0px)) 12px 12px;
+  }
+  .header-content{
+    flex-direction:column;
+    align-items:stretch;
+    gap:10px;
+  }
+  .header-left{
+    gap:10px;
+    flex-wrap:nowrap;
+    align-items:center;
+  }
+  .header-logo{
+    flex:0 0 auto;
+  }
+  .header-logo svg{
+    height:32px;
+  }
+  .header h1{
+    font-size:17px;
+    line-height:1.2;
+  }
+  .header-subtitle{
+    font-size:11.5px;
+    margin-top:2px;
+  }
+  .quota-panel{
+    width:100%;
+    margin-top:0;
+    gap:8px;
+    justify-content:space-between;
+    align-items:center;
+    flex-wrap:nowrap;
+    min-width:0;
+  }
+  .quota-panel-auth,
+  .quota-panel-account{
+    flex:1 1 auto;
+    min-width:0;
+    gap:6px;
+    flex-wrap:wrap;
+    align-items:center;
+  }
+  .quota-panel-text{
+    flex:1 1 100%;
+    min-width:0;
+    overflow:hidden;
+    text-overflow:ellipsis;
+    font-size:12px;
+  }
+  .quota-panel-btn{
+    min-height:36px;
+    padding:6px 12px;
+    font-size:12.5px;
+    white-space:nowrap;
+  }
+  .help-button{
+    width:36px;
+    height:36px;
+    flex:0 0 auto;
+  }
+
+  /* Pasek materiałów — wygodne przewijanie palcem */
+  .pro-material-bar{
+    margin:8px 0 0;
+    padding:0 10px;
+    gap:6px;
+    flex-wrap:nowrap;
+    overflow-x:auto;
+    -webkit-overflow-scrolling:touch;
+    scrollbar-width:none;
+  }
+  .pro-material-bar::-webkit-scrollbar{
+    display:none;
+  }
+  .pro-material-tabs{
+    flex-wrap:nowrap;
+    flex:0 0 auto;
+  }
+  .pro-mat-tab{
+    flex:0 0 auto;
+    min-height:36px;
+    padding:6px 12px;
+    white-space:nowrap;
+  }
+
+  /* Główny układ i karty */
+  .container{
+    padding:10px;
+    gap:12px;
+  }
+  .panel-left{
+    gap:12px !important;
+  }
+  .panel-left .card-header,
+  .panel-right .card-header{
+    padding:10px 12px;
+    font-size:14px;
+  }
+  .panel-left .card-content,
+  .panel-summary-card .card-content{
+    padding:12px;
+  }
+  .panel-preview-card .card-content{
+    padding:10px;
+  }
+
+  /* Wygodne pola do wpisywania palcem (16px eliminuje auto-zoom w iOS) */
+  .panel-left .compact-inline-fields{
+    grid-template-columns:1fr 1fr;
+    gap:8px;
+  }
+  .panel-left .compact-inline-input,
+  .panel-left .draft-cell-input,
+  input[type="number"],
+  input[type="text"],
+  input[type="email"],
+  select,
+  textarea{
+    font-size:16px;
+  }
+  .panel-left .compact-inline-input{
+    height:40px;
+    padding:6px 10px;
+  }
+  .panel-left .draft-cell{
+    padding:4px 3px;
+  }
+  .panel-left .draft-cell-input{
+    height:38px;
+    min-height:38px;
+    padding:6px 6px;
+    font-size:16px;
+  }
+  .panel-left .draft-table thead th{
+    padding:8px 4px;
+    font-size:11px;
+  }
+  .panel-left .draft-row-actions{
+    gap:4px;
+  }
+  .panel-left .draft-options-toggle{
+    width:34px;
+    height:34px;
+    font-size:14px;
+    display:inline-flex;
+    align-items:center;
+    justify-content:center;
+  }
+  .panel-left .grain-btn{
+    min-height:38px;
+    padding:6px 12px;
+    font-size:13px;
+    flex:1 1 auto;
+  }
+  .panel-left .panel-left-actions{
+    gap:8px;
+  }
+  .panel-left .panel-left-actions .btn{
+    flex:1 1 auto;
+    min-height:42px;
+  }
+  .pro-inline-options{
+    grid-template-columns:1fr;
+    gap:8px;
+  }
+  .pro-trim-toggle-btn{
+    width:100%;
+    min-height:40px;
+  }
+  .pro-trim-grid{
+    grid-template-columns:1fr 1fr;
+    gap:8px;
+  }
+
+  /* Panel opcji formatki jako wysuwana karta od dołu ekranu */
+  .panel-item-options-wrap.visible{
+    position:fixed !important;
+    left:10px !important;
+    right:10px !important;
+    bottom:calc(10px + env(safe-area-inset-bottom, 0px)) !important;
+    top:auto !important;
+    width:auto !important;
+    max-width:none !important;
+    max-height:76dvh;
+    overflow-y:auto;
+    z-index:950;
+    filter:drop-shadow(0 -6px 24px rgba(15,23,42,0.28));
+  }
+  .item-options-card .draft-options-panel{
+    padding:12px;
+    gap:12px;
+  }
+  .item-options-card .draft-options-inline--nowrap{
+    gap:6px;
+  }
+  .item-options-card .draft-options-inline--nowrap .edge-label{
+    min-height:38px;
+    padding:6px 4px;
+    font-size:12px;
+  }
+  .item-options-card .draft-options-inline--nowrap .edge-label span{
+    font-size:11px;
+  }
+  .item-options-card .edge-buttons .btn,
+  .item-options-card .draft-options-actions .btn{
+    min-height:36px;
+    padding:6px 12px;
+    font-size:12.5px;
+  }
+
+  /* Podgląd rozkroju i przełącznik arkuszy */
+  .panel-preview-card .canvas-container{
+    padding:6px;
+    height:min(56dvh, 380px);
+    min-height:240px;
+  }
+  #mainSvg{
+    touch-action:pan-y;
+  }
+  .canvas-hint{
+    left:8px;
+    right:8px;
+    bottom:8px;
+    font-size:10px;
+    text-align:center;
+    line-height:1.25;
+  }
+  .sheet-tabs{
+    flex-wrap:nowrap;
+    overflow-x:auto;
+    -webkit-overflow-scrolling:touch;
+    padding:2px 0 6px;
+    scrollbar-width:thin;
+  }
+  .sheet-tab-button{
+    flex:0 0 auto;
+    max-width:none;
+    min-height:36px;
+    padding:6px 12px;
+  }
+  .preview-actions-grid{
+    grid-template-columns:repeat(2,minmax(0,1fr));
+    gap:8px;
+    margin-top:12px;
+  }
+  .preview-actions-grid #btnCalculate{
+    grid-column:1 / -1;
+    min-height:44px;
+    font-size:15px;
+    font-weight:600;
+  }
+  .preview-actions-grid .btn{
+    min-height:42px;
+    padding:8px 10px;
+    font-size:13px;
+  }
+
+  /* Lista cięć i kalkulator kosztów */
+  .cut-list-scroll{
+    height:auto;
+    max-height:50dvh;
+    padding:10px;
+  }
+  .cut-step{
+    min-height:44px;
+    padding:8px 10px;
+  }
+  .pro-cost-toggle{
+    min-height:42px;
+    font-size:13px;
+  }
+  .pro-cost-grid{
+    grid-template-columns:1fr 1fr;
+    gap:8px;
+  }
+  .pro-cost-grid input,
+  .pro-cost-grid select{
+    min-height:38px;
+    font-size:15px;
+    padding:6px 8px;
+  }
+
+  /* Modale */
+  .billing-modal-overlay{
+    padding:10px;
+    align-items:flex-end;
+  }
+  .billing-modal-box{
+    padding:20px 16px calc(18px + env(safe-area-inset-bottom, 0px));
+    max-height:92dvh;
+    border-radius:16px 16px 12px 12px;
+  }
+  .billing-modal-close{
+    top:10px;
+    right:10px;
+    width:36px;
+    height:36px;
+    display:inline-flex;
+    align-items:center;
+    justify-content:center;
+  }
+  .billing-modal-box .btn,
+  .billing-action-btn,
+  .billing-modal-close-btn{
+    min-height:42px;
+  }
+  .pro-project-toolbar .billing-input{
+    min-width:0;
+    flex:1 1 100%;
+    margin-bottom:0;
+  }
+  .pro-project-row{
+    flex-direction:column;
+    align-items:stretch;
+  }
+  .pro-project-btns{
+    width:100%;
+    flex-wrap:wrap;
+  }
+  .pro-project-btns .btn{
+    flex:1 1 auto;
+    min-height:38px;
+  }
+  .pro-csv-replace{
+    margin:4px 0 0;
+    width:100%;
+  }
+  .pro-csv-footer{
+    flex-direction:column-reverse;
+  }
+  .pro-csv-footer .btn{
+    width:100%;
+    min-height:42px;
+  }
+  .pro-toast{
+    max-width:calc(100vw - 24px);
+    text-align:center;
+    bottom:calc(16px + env(safe-area-inset-bottom, 0px));
+  }
+
+  /* Stopka */
+  .footer{
+    padding:14px 12px calc(14px + env(safe-area-inset-bottom, 0px));
+    font-size:12px;
+  }
+  .footer-content{
+    flex-direction:column;
+    align-items:stretch;
+    text-align:center;
+    gap:10px;
+  }
+  .footer-actions{
+    justify-content:center;
+    gap:8px;
+  }
+  .contact-link,
+  .privacy-link{
+    min-height:38px;
+    padding:6px 12px;
+    font-size:12.5px;
+  }
+}
+
+@media (max-width: 640px){
+  .summary-layout{
+    grid-template-columns:1fr;
+    gap:12px;
+  }
+  .billing-account-links{
+    flex-direction:column;
+    gap:8px;
+  }
+  .pro-cost-grid{
+    grid-template-columns:1fr;
+  }
+}
+
+@media (max-width: 390px){
+  .panel-left .draft-cell-input{
+    padding:6px 4px;
+  }
+  .panel-left .draft-options-toggle{
+    width:30px;
+    height:32px;
+  }
+  .preview-actions-grid{
+    gap:6px;
+  }
+}
+
+/* ── PWA: przycisk instalacji, instrukcja iOS i pasek trybu offline ─────── */
+.pwa-install-btn{
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  padding:6px 12px;
+  white-space:nowrap;
+}
+.pwa-install-btn svg{
+  flex:0 0 auto;
+}
+.pwa-ios-overlay{
+  position:fixed;
+  inset:0;
+  z-index:10010;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  padding:16px;
+  background:rgba(15,23,42,0.58);
+}
+.pwa-ios-box{
+  position:relative;
+  width:min(400px, 100%);
+  padding:24px 22px calc(20px + env(safe-area-inset-bottom, 0px));
+  border-radius:16px;
+  background:#fff;
+  color:#0f172a;
+  box-shadow:0 24px 64px rgba(15,23,42,0.28);
+}
+.pwa-ios-box h2{
+  margin:0 28px 10px 0;
+  font-size:19px;
+  line-height:1.25;
+}
+.pwa-ios-box p{
+  margin:0 0 12px;
+  font-size:13.5px;
+  color:#475569;
+  line-height:1.5;
+}
+.pwa-ios-steps{
+  margin:0 0 18px;
+  padding-left:20px;
+  display:grid;
+  gap:8px;
+  font-size:13.5px;
+  color:#1e293b;
+  line-height:1.45;
+}
+.pwa-ios-close{
+  position:absolute;
+  top:12px;
+  right:12px;
+  width:36px;
+  height:36px;
+  border:0;
+  border-radius:8px;
+  background:transparent;
+  color:#64748b;
+  font-size:24px;
+  line-height:1;
+  cursor:pointer;
+}
+.pwa-ios-close:hover{
+  background:#f1f5f9;
+  color:#0f172a;
+}
+.pwa-ios-ok{
+  width:100%;
+  min-height:42px;
+}
+.pwa-offline-banner{
+  position:fixed;
+  left:12px;
+  right:12px;
+  bottom:calc(12px + env(safe-area-inset-bottom, 0px));
+  max-width:420px;
+  margin:0 auto;
+  z-index:10005;
+  padding:10px 14px;
+  border-radius:10px;
+  background:#1e293b;
+  color:#f8fafc;
+  border:1px solid rgba(251,191,36,0.45);
+  font-size:12.5px;
+  font-weight:500;
+  text-align:center;
+  box-shadow:0 12px 28px rgba(15,23,42,0.24);
+  opacity:0;
+  pointer-events:none;
+  transform:translateY(14px);
+  transition:opacity 0.18s ease, transform 0.18s ease;
+}
+.pwa-offline-banner.is-visible{
+  opacity:1;
+  transform:translateY(0);
+}
+
+/* Ergonomia dotykowa dla tabletów (iPad / Android) */
+@media (pointer: coarse) and (min-width: 769px){
+  .panel-left .draft-cell-input,
+  .panel-left .compact-inline-input{
+    min-height:36px;
+    height:36px;
+    font-size:16px;
+  }
+  .panel-left .draft-options-toggle{
+    width:32px;
+    height:32px;
+    display:inline-flex;
+    align-items:center;
+    justify-content:center;
+  }
+  .btn,
+  .quota-panel-btn,
+  .pro-mat-tab,
+  .sheet-tab-button{
+    min-height:40px;
+  }
 }

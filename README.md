@@ -2,11 +2,19 @@
 
 Aplikacja webowa do optymalizacji rozkroju płyt meblowych (plan cięć **strict 2-stage** pod piłę panelową) z pełnym kodem silnika rozkroju działającym **bezpośrednio w przeglądarce** (Web Worker).
 
-## Architektura
-- **Silnik rozkroju w przeglądarce:** cały algorytm znajduje się jawnie w `public/js/optimizer-engine.js` i wykonuje obliczenia lokalnie w przeglądarce użytkownika za pomocą Web Workera.
+## Architektura (React 19 + TypeScript)
+- **Interfejs i logika w `src/`:** aplikacja została rozdzielona na czytelne moduły React + TypeScript:
+  - `src/types/` — kontrakty domenowe (rozkroje, projekty, autoryzacja)
+  - `src/config/` — stałe, opcje i funkcje pomocnicze
+  - `src/services/` — czyste serwisy (`csvService`, `costCalculator`, `projectStorage`, `pdfLabelsService`, `contactService`)
+  - `src/engine/` — typowany adapter (`optimizerBridge`) i obsługa dotyku SVG (`touchBridge`)
+  - `src/hooks/` — hooki (`useAuth`, `usePWA`, `useToast`, `useProjects`)
+  - `src/components/` — layout, obszar roboczy, PWA i modale
+  - `src/admin/` — panel administratora w React + TypeScript
+- **Silnik rozkroju w przeglądarce:** sprawdzony algorytm znajduje się w `public/js/optimizer-engine.js`, jest ładowany przez `src/engine/optimizerBridge.ts` i wykonuje obliczenia lokalnie w przeglądarce (Web Worker).
 - **Logowanie Google i biała lista:** dostęp do aplikacji oraz synchronizacja projektów opierają się na **Firebase Authentication** i **Cloud Firestore** (`allowedUsers`).
 - **Panel administratora (`/admin`):** logowanie przez Google (`baluch.arek@gmail.com`) do dodawania, blokowania i usuwania uprawnionych adresów e-mail oraz podglądu wiadomości kontaktowych.
-- **Brak płatności Stripe i brak Google Cloud Run:** zbudowany folder `dist/` może być hostowany na dowolnym hostingu statycznym (np. GitHub Pages, Firebase Hosting).
+- **PWA i hosting statyczny:** pełna zgodność z PWA (`vite-plugin-pwa`, tryb offline, instalacja na telefonie/tablecie); zbudowany folder `dist/` działa na GitHub Pages i dowolnym hostingu statycznym.
 
 ## Firebase (dedykowany projekt)
 - **ID projektu:** `rich-crossing-v8spf`

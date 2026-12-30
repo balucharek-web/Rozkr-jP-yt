@@ -259,38 +259,72 @@ async function resolveIsAllowed(user: User | null, isAdmin: boolean): Promise<bo
 let cachedUserInfo: CutlistFirebaseUser | null = null;
 const authListeners = new Set<(user: CutlistFirebaseUser | null) => void>();
 let initialAuthResolved = false;
+const syncedUserUids = new Set<string>();
+const pendingEnsureUserDocs = new Map<string, Promise<void>>();
 
 async function ensureUserDocs(user: User): Promise<void> {
   if (!user.emailVerified || !user.email) return;
-  const userRef = doc(db, 'users', user.uid);
-  try {
-    const userSnap = await getDoc(userRef);
-    if (!userSnap.exists()) {
-      await setDoc(userRef, {
-        ownerId: user.uid,
-        displayName: String(user.displayName || '').slice(0, 120),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}`);
+  if (syncedUserUids.has(user.uid)) return;
+
+  const existingTask = pendingEnsureUserDocs.get(user.uid);
+  if (existingTask) {
+    return existingTask;
   }
 
-  const infoRef = doc(db, 'users', user.uid, 'private', 'info');
-  try {
-    const infoSnap = await getDoc(infoRef);
-    if (!infoSnap.exists()) {
-      await setDoc(infoRef, {
-        ownerId: user.uid,
-        email: normalizeEmail(user.email),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+  const task = (async () => {
+    const userPath = `users/${user.uid}`;
+    const userRef = doc(db, 'users', user.uid);
+    let userExists = false;
+    try {
+      const userSnap = await getDoc(userRef);
+      userExists = userSnap.exists();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, userPath);
     }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}/private/info`);
-  }
+
+    if (!userExists) {
+      try {
+        await setDoc(userRef, {
+          ownerId: user.uid,
+          displayName: String(user.displayName || '').slice(0, 120),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, userPath);
+      }
+    }
+
+    const infoPath = `users/${user.uid}/private/info`;
+    const infoRef = doc(db, 'users', user.uid, 'private', 'info');
+    let infoExists = false;
+    try {
+      const infoSnap = await getDoc(infoRef);
+      infoExists = infoSnap.exists();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, infoPath);
+    }
+
+    if (!infoExists) {
+      try {
+        await setDoc(infoRef, {
+          ownerId: user.uid,
+          email: normalizeEmail(user.email || ''),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, infoPath);
+      }
+    }
+
+    syncedUserUids.add(user.uid);
+  })().finally(() => {
+    pendingEnsureUserDocs.delete(user.uid);
+  });
+
+  pendingEnsureUserDocs.set(user.uid, task);
+  return task;
 }
 
 async function buildUserInfo(user: User | null): Promise<CutlistFirebaseUser | null> {
@@ -373,7 +407,9 @@ export const cutlistFirebaseBridge = {
     return cachedUserInfo;
   },
   async signOut(): Promise<void> {
+    const uid = auth.currentUser?.uid;
     await firebaseSignOut(auth);
+    if (uid) syncedUserUids.delete(uid);
     cachedUserInfo = null;
     notifyAuthListeners(null);
   },
