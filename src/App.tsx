@@ -1,14 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppFooter } from './components/layout/AppFooter';
 import { AppHeader } from './components/layout/AppHeader';
-import { MaterialBar } from './components/layout/MaterialBar';
 import { AccountModal } from './components/modals/AccountModal';
 import { ContactModal } from './components/modals/ContactModal';
 import { CsvImportModal } from './components/modals/CsvImportModal';
 import { HelpModal } from './components/modals/HelpModal';
-import { MaterialModal } from './components/modals/MaterialModal';
 import { PrivacyModal } from './components/modals/PrivacyModal';
-import { ProjectsModal } from './components/modals/ProjectsModal';
 import { IosInstallModal } from './components/pwa/IosInstallModal';
 import { OfflineBanner } from './components/pwa/OfflineBanner';
 import { CuttingWorkspace } from './components/workspace/CuttingWorkspace';
@@ -38,9 +35,7 @@ export function App() {
   const [helpOpen, setHelpOpen] = useState(false);
   const [contactOpen, setContactOpen] = useState(false);
   const [privacyOpen, setPrivacyOpen] = useState(false);
-  const [projectsOpen, setProjectsOpen] = useState(false);
   const [csvOpen, setCsvOpen] = useState(false);
-  const [materialModalMode, setMaterialModalMode] = useState<'add' | 'edit' | null>(null);
 
   const [accountOpen, setAccountOpen] = useState(false);
   const [accountInitialMsg, setAccountInitialMsg] = useState('');
@@ -114,11 +109,6 @@ export function App() {
     }
   }, []);
 
-  const handleOpenProjects = useCallback(() => {
-    projects.refreshProjectsList();
-    setProjectsOpen(true);
-  }, [projects]);
-
   const handleOpenAdmin = useCallback(() => {
     window.location.href = './admin.html';
   }, []);
@@ -170,41 +160,19 @@ export function App() {
       });
   }, [projects.currentProject.name, projects.activeMaterial?.name, toast]);
 
-  const handleSaveMaterial = useCallback(
-    (name: string, thicknessMm: number) => {
-      if (materialModalMode === 'edit') {
-        projects.updateActiveMaterialMeta(name, thicknessMm);
-      } else {
-        projects.addMaterial(name, thicknessMm);
-      }
-    },
-    [materialModalMode, projects],
-  );
-
   const activeCosts = projects.activeMaterial?.costs || createDefaultCosts();
 
   return (
     <>
       <AppHeader
-        projectName={projects.currentProject.name}
         user={user}
         authLoading={authLoading}
         helpOpen={helpOpen}
         canInstallPwa={pwa.canInstall}
-        onOpenProjects={handleOpenProjects}
         onOpenAccount={handleOpenAccount}
         onOpenAdmin={handleOpenAdmin}
         onInstallPwa={() => void pwa.promptInstall()}
         onOpenHelp={() => setHelpOpen(true)}
-      />
-
-      <MaterialBar
-        materials={projects.currentProject.materials}
-        activeMaterialId={projects.activeMaterialId}
-        activeMaterialItemCount={projects.activeMaterialItemCount}
-        onSelectMaterial={projects.switchMaterial}
-        onAddMaterial={() => setMaterialModalMode('add')}
-        onEditMaterial={() => setMaterialModalMode('edit')}
       />
 
       <CuttingWorkspace
@@ -247,35 +215,10 @@ export function App() {
         onAuthSuccess={handleAuthSuccess}
       />
 
-      <ProjectsModal
-        open={projectsOpen}
-        currentProject={projects.currentProject}
-        projectsList={projects.projectsList}
-        onClose={() => setProjectsOpen(false)}
-        onSave={projects.saveProjectWithName}
-        onCreateNew={projects.createNewProject}
-        onOpen={projects.openProjectById}
-        onDuplicate={projects.duplicateProjectById}
-        onDelete={projects.deleteProjectById}
-        onExportJson={projects.exportProjectJson}
-        onImportJson={projects.importProjectJson}
-        onError={toast.showToast}
-      />
-
       <CsvImportModal
         open={csvOpen}
         onClose={() => setCsvOpen(false)}
         onConfirmImport={handleImportCsvRows}
-        onError={toast.showToast}
-      />
-
-      <MaterialModal
-        mode={materialModalMode}
-        activeMaterial={projects.activeMaterial}
-        canDelete={projects.currentProject.materials.length > 1}
-        onClose={() => setMaterialModalMode(null)}
-        onSave={handleSaveMaterial}
-        onDelete={projects.deleteActiveMaterial}
         onError={toast.showToast}
       />
 

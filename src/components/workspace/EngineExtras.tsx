@@ -64,7 +64,7 @@ export function EngineExtras({
         </div>
 
         <div className="compact-inline-field pro-trim-toggle-wrap">
-          <label>&nbsp;</label>
+          <label className="pro-trim-spacer-label" aria-hidden="true">&nbsp;</label>
           <button
             type="button"
             className="btn btn-outline btn-sm pro-trim-toggle-btn"
