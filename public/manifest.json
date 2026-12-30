@@ -2,7 +2,7 @@
   "name": "Konfigurator Rozkroju Płyt",
   "short_name": "Rozkrój Płyt",
   "description": "Profesjonalny konfigurator rozkroju płyt meblowych z planem cięć strict 2-stage.",
-  "start_url": "/",
+  "start_url": "./",
   "display": "standalone",
   "background_color": "#f8fafc",
   "theme_color": "#78be20",

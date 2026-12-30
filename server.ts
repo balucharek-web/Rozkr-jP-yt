@@ -183,7 +183,7 @@ async function bootstrap() {
       server: { middlewareMode: true },
       appType: 'spa',
     });
-    app.get('/admin', async (req, res, next) => {
+    app.get(['/admin', '/admin.html'], async (req, res, next) => {
       try {
         const htmlPath = path.resolve(__dirname, 'admin.html');
         const template = await fsp.readFile(htmlPath, 'utf8');

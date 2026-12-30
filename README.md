@@ -34,4 +34,8 @@ Budowanie wersji statycznej (`dist/`):
 npm run build
 ```
 
-Po publikacji na własnej domenie (np. GitHub Pages lub Firebase Hosting) dodaj ją w konsoli Firebase (**Authentication → Settings → Authorized domains**), aby działało logowanie Google.
+## Automatyczne publikowanie na GitHub Pages
+Repozytorium zawiera gotowy workflow `.github/workflows/deploy-pages.yml`:
+1. Na GitHubie otwórz repozytorium **Settings → Pages** i w polu **Source** wybierz **GitHub Actions**.
+2. Po wypchnięciu zmian na branch `main` (lub `master`) aplikacja zbuduje się i opublikuje automatycznie pod adresem `https://<twoja-nazwa>.github.io/<nazwa-repo>/`.
+3. Dodaj domenę `<twoja-nazwa>.github.io` w konsoli Firebase (**Authentication → Settings → Authorized domains**), aby działało logowanie Google.

@@ -16798,8 +16798,8 @@ async function ensurePdfUnicodeFont(pdf) {
     if (!__pdfFontBase64Cache.regular || !__pdfFontBase64Cache.bold) {
       if (!__pdfFontBase64Cache.promise) {
         __pdfFontBase64Cache.promise = Promise.all([
-          fetch('/fonts/DejaVuSans.ttf').then(r => { if (!r.ok) throw new Error('Brak fontu regular'); return r.arrayBuffer(); }),
-          fetch('/fonts/DejaVuSans-Bold.ttf').then(r => { if (!r.ok) throw new Error('Brak fontu bold'); return r.arrayBuffer(); })
+          fetch('fonts/DejaVuSans.ttf').then(r => { if (!r.ok) throw new Error('Brak fontu regular'); return r.arrayBuffer(); }),
+          fetch('fonts/DejaVuSans-Bold.ttf').then(r => { if (!r.ok) throw new Error('Brak fontu bold'); return r.arrayBuffer(); })
         ]).then(([regBuf, boldBuf]) => {
           __pdfFontBase64Cache.regular = arrayBufferToBase64_(regBuf);
           __pdfFontBase64Cache.bold = arrayBufferToBase64_(boldBuf);

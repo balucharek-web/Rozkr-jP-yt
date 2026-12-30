@@ -159,7 +159,7 @@
   };
 
   window.openAdminPanel = function () {
-    window.location.href = '/admin';
+    window.location.href = './admin.html';
   };
 
   // Bramka calculate() — sprawdza dane wejściowe oraz dostęp (zalogowanie + biała lista)
