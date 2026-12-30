@@ -1,18 +1,82 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import { execSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
+function resolveBuildInfo() {
+  const builtAt = new Date().toISOString();
+  let commitCount: number | null = null;
+  let commitHash = '';
+  try {
+    const rawCount = execSync('git rev-list --count HEAD', {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    const parsed = Number.parseInt(rawCount, 10);
+    if (Number.isFinite(parsed) && parsed > 0) commitCount = parsed;
+  } catch {
+    commitCount = null;
+  }
+  try {
+    commitHash = execSync('git rev-parse --short HEAD', {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    commitHash = '';
+  }
+  const envSha = (process.env.GITHUB_SHA || '').slice(0, 8);
+  const prefix = envSha || commitHash;
+  const buildId = prefix ? `${prefix}-${builtAt}` : builtAt;
+  return {
+    buildId,
+    builtAt,
+    commitCount,
+  };
+}
+
+function appVersionManifestPlugin(buildInfo: { buildId: string; builtAt: string; commitCount: number | null }): Plugin {
+  const payload = JSON.stringify(buildInfo, null, 2);
+  return {
+    name: 'app-version-manifest',
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const reqUrl = (req.url || '').split('?')[0];
+        if (reqUrl === '/version.json' || reqUrl.endsWith('/version.json')) {
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          res.end(payload);
+          return;
+        }
+        next();
+      });
+    },
+    closeBundle(error?: Error) {
+      if (error) return;
+      const distDir = path.resolve(__dirname, 'dist');
+      if (fs.existsSync(distDir)) {
+        fs.writeFileSync(path.join(distDir, 'version.json'), payload, 'utf8');
+      }
+    },
+  };
+}
+
 export default defineConfig(() => {
+  const buildInfo = resolveBuildInfo();
   return {
     base: './',
+    define: {
+      __APP_BUILD_INFO__: JSON.stringify(buildInfo),
+    },
     plugins: [
       react(),
       tailwindcss(),
+      appVersionManifestPlugin(buildInfo),
       VitePWA({
-        registerType: 'autoUpdate',
+        registerType: 'prompt',
         injectRegister: null,
         manifestFilename: 'manifest.json',
         includeAssets: [],
@@ -53,11 +117,15 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,ttf,woff,woff2}'],
-          globIgnores: ['**/assets/aistudio/**'],
+          globIgnores: ['**/assets/aistudio/**', '**/version.json'],
           maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
           navigateFallback: null,
           cleanupOutdatedCaches: true,
           runtimeCaching: [
+            {
+              urlPattern: /\/version\.json(\?.*)?$/i,
+              handler: 'NetworkOnly',
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',

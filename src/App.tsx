@@ -8,6 +8,7 @@ import { HelpModal } from './components/modals/HelpModal';
 import { PrivacyModal } from './components/modals/PrivacyModal';
 import { IosInstallModal } from './components/pwa/IosInstallModal';
 import { OfflineBanner } from './components/pwa/OfflineBanner';
+import { UpdateBanner } from './components/pwa/UpdateBanner';
 import { CuttingWorkspace } from './components/workspace/CuttingWorkspace';
 import { ToastNotification } from './components/workspace/ToastNotification';
 import { createDefaultCosts } from './config/constants';
@@ -223,6 +224,13 @@ export function App() {
       />
 
       <IosInstallModal open={pwa.iosGuideOpen} onClose={pwa.closeIosGuide} />
+      <UpdateBanner
+        visible={pwa.updateAvailable}
+        updatesBehind={pwa.updatesBehind}
+        isUpdating={pwa.isUpdating}
+        onUpdate={() => void pwa.applyUpdate()}
+        onDismiss={pwa.dismissUpdate}
+      />
       <OfflineBanner isOnline={pwa.isOnline} />
       <ToastNotification message={toast.message} visible={toast.visible} />
     </>
