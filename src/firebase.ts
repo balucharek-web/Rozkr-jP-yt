@@ -21,6 +21,7 @@ import {
   setDoc,
   updateDoc,
   where,
+  writeBatch,
   type Timestamp,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
@@ -584,12 +585,28 @@ export const cutlistFirebaseBridge = {
       const snap = await getDocs(q);
       const rows = snap.docs.map((d) => {
         const m = d.data();
+        const rawMeta = Array.isArray(m.attachmentsMeta) ? m.attachmentsMeta : [];
+        const attachmentsMeta = rawMeta
+          .slice(0, 3)
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((item) => ({
+            id: sanitizeDocId(typeof item.id === 'string' ? item.id : undefined, 'att'),
+            name: String(item.name || 'zalacznik').slice(0, 120),
+            mimeType: String(item.mimeType || 'application/octet-stream').slice(0, 80),
+            sizeBytes: Number(item.sizeBytes) || 0,
+          }));
         return {
           id: d.id,
           name: String(m.name || ''),
           email: String(m.email || ''),
           message: String(m.message || ''),
+          status: m.status === 'done' ? 'done' : 'open',
+          attachmentCount: Number.isFinite(Number(m.attachmentCount))
+            ? Number(m.attachmentCount)
+            : attachmentsMeta.length,
+          attachmentsMeta,
           createdAt: toIsoString(m.createdAt),
+          updatedAt: toIsoString(m.updatedAt),
           source: 'firebase',
         };
       });
@@ -599,19 +616,117 @@ export const cutlistFirebaseBridge = {
       handleFirestoreError(err, OperationType.LIST, path);
     }
   },
-  async submitContactMessage(input: { name?: string; email: string; message: string }): Promise<string> {
+  async submitContactMessage(input: {
+    name?: string;
+    email: string;
+    message: string;
+    attachments?: { name: string; mimeType: string; sizeBytes: number; dataUrl: string }[];
+  }): Promise<string> {
     const id = sanitizeDocId(`msg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`, 'msg');
     const path = `contactMessages/${id}`;
+    const safeAttachments = Array.isArray(input.attachments) ? input.attachments.slice(0, 3) : [];
+    const attachmentsWithIds = safeAttachments.map((att, idx) => ({
+      id: sanitizeDocId(`att_${idx + 1}_${Math.random().toString(36).slice(2, 8)}`, 'att'),
+      name: String(att.name || `zalacznik_${idx + 1}`).trim().slice(0, 120),
+      mimeType: String(att.mimeType || '').trim(),
+      sizeBytes: Math.max(1, Math.min(650000, Math.round(Number(att.sizeBytes) || 1))),
+      dataUrl: String(att.dataUrl || ''),
+    }));
+    const attachmentsMeta = attachmentsWithIds.map(({ id: attId, name, mimeType, sizeBytes }) => ({
+      id: attId,
+      name,
+      mimeType,
+      sizeBytes,
+    }));
+
     try {
-      await setDoc(doc(db, 'contactMessages', id), {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'contactMessages', id), {
         name: String(input.name || '').trim().slice(0, 100),
         email: normalizeEmail(input.email).slice(0, 254),
         message: String(input.message || '').trim().slice(0, 5000),
+        status: 'open',
+        attachmentCount: attachmentsMeta.length,
+        attachmentsMeta,
         createdAt: serverTimestamp(),
       });
+      for (const att of attachmentsWithIds) {
+        batch.set(doc(db, 'contactMessages', id, 'attachments', att.id), {
+          name: att.name,
+          mimeType: att.mimeType,
+          sizeBytes: att.sizeBytes,
+          dataUrl: att.dataUrl,
+          createdAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
       return id;
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, path);
+    }
+  },
+  async setContactMessageStatus(messageId: string, status: 'open' | 'done'): Promise<void> {
+    const fbUser = auth.currentUser;
+    if (!fbUser || !(await resolveIsAdmin(fbUser))) {
+      throw new Error('Brak uprawnień administratora.');
+    }
+    const safeId = sanitizeDocId(messageId, 'msg');
+    const path = `contactMessages/${safeId}`;
+    try {
+      await updateDoc(doc(db, 'contactMessages', safeId), {
+        status: status === 'done' ? 'done' : 'open',
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  },
+  async deleteContactMessage(messageId: string): Promise<void> {
+    const fbUser = auth.currentUser;
+    if (!fbUser || !(await resolveIsAdmin(fbUser))) {
+      throw new Error('Brak uprawnień administratora.');
+    }
+    const safeId = sanitizeDocId(messageId, 'msg');
+    const path = `contactMessages/${safeId}`;
+    try {
+      const attCol = collection(db, 'contactMessages', safeId, 'attachments');
+      const attSnap = await getDocs(query(attCol, limit(10))).catch(() => null);
+      const batch = writeBatch(db);
+      if (attSnap) {
+        for (const attDoc of attSnap.docs) {
+          batch.delete(attDoc.ref);
+        }
+      }
+      batch.delete(doc(db, 'contactMessages', safeId));
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  },
+  async getContactAttachment(
+    messageId: string,
+    attachmentId: string,
+  ): Promise<{ id: string; name: string; mimeType: string; sizeBytes: number; dataUrl: string } | null> {
+    const fbUser = auth.currentUser;
+    if (!fbUser || !(await resolveIsAdmin(fbUser))) {
+      throw new Error('Brak uprawnień administratora.');
+    }
+    const safeMsgId = sanitizeDocId(messageId, 'msg');
+    const safeAttId = sanitizeDocId(attachmentId, 'att');
+    const path = `contactMessages/${safeMsgId}/attachments/${safeAttId}`;
+    try {
+      const snap = await getDoc(doc(db, 'contactMessages', safeMsgId, 'attachments', safeAttId));
+      if (!snap.exists()) return null;
+      const d = snap.data();
+      return {
+        id: snap.id,
+        name: String(d.name || 'zalacznik'),
+        mimeType: String(d.mimeType || ''),
+        sizeBytes: Number(d.sizeBytes) || 0,
+        dataUrl: String(d.dataUrl || ''),
+      };
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, path);
     }
   },
 };

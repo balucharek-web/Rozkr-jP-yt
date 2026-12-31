@@ -1,8 +1,16 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { cutlistFirebaseBridge, type AllowedUserRecord } from '../firebase';
-import type { AuthUser, ContactMessageRecord } from '../types/auth';
+import { dataUrlToSafeBlobUrl, formatBytes } from '../services/contactService';
+import type { AuthUser, ContactAttachmentMeta, ContactMessageRecord } from '../types/auth';
 
 type MessageKind = 'error' | 'success';
+
+interface AttachmentPreviewState {
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  blobUrl: string;
+}
 
 interface BannerState {
   text: string;
@@ -32,10 +40,35 @@ export function AdminApp() {
   const [usersLoading, setUsersLoading] = useState(true);
   const [messages, setMessages] = useState<ContactMessageRecord[]>([]);
   const [messagesLoaded, setMessagesLoaded] = useState(false);
+  const [busyMsgId, setBusyMsgId] = useState<string | null>(null);
+  const [loadingAttKey, setLoadingAttKey] = useState<string | null>(null);
+  const [attPreview, setAttPreview] = useState<AttachmentPreviewState | null>(null);
 
   const [newEmail, setNewEmail] = useState('');
   const [newNote, setNewNote] = useState('');
   const [addingUser, setAddingUser] = useState(false);
+
+  const closeAttPreview = useCallback(() => {
+    setAttPreview((prev) => {
+      if (prev?.blobUrl) URL.revokeObjectURL(prev.blobUrl);
+      return null;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!attPreview) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeAttPreview();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [attPreview, closeAttPreview]);
+
+  useEffect(() => {
+    return () => {
+      if (attPreview?.blobUrl) URL.revokeObjectURL(attPreview.blobUrl);
+    };
+  }, [attPreview]);
 
   const loadAllowedUsers = useCallback(async () => {
     setUsersLoading(true);
@@ -169,6 +202,78 @@ export function AdminApp() {
     }
   };
 
+  const handleToggleMessageStatus = async (msg: ContactMessageRecord) => {
+    const nextStatus = msg.status === 'done' ? 'open' : 'done';
+    setBusyMsgId(msg.id);
+    setBanner(null);
+    try {
+      await cutlistFirebaseBridge.setContactMessageStatus(msg.id, nextStatus);
+      setMessages((prev) =>
+        prev.map((row) => (row.id === msg.id ? { ...row, status: nextStatus } : row)),
+      );
+      setBanner({
+        text: nextStatus === 'done' ? 'Oznaczono wiadomość jako zrobioną.' : 'Przywrócono wiadomość jako nową.',
+        kind: 'success',
+      });
+    } catch (err) {
+      setBanner({
+        text: (err as Error)?.message || 'Nie udało się zmienić statusu wiadomości.',
+        kind: 'error',
+      });
+    } finally {
+      setBusyMsgId(null);
+    }
+  };
+
+  const handleDeleteMessage = async (msg: ContactMessageRecord) => {
+    setBusyMsgId(msg.id);
+    setBanner(null);
+    try {
+      await cutlistFirebaseBridge.deleteContactMessage(msg.id);
+      setMessages((prev) => prev.filter((row) => row.id !== msg.id));
+      setBanner({ text: 'Usunięto wiadomość.', kind: 'success' });
+    } catch (err) {
+      setBanner({
+        text: (err as Error)?.message || 'Nie udało się usunąć wiadomości.',
+        kind: 'error',
+      });
+    } finally {
+      setBusyMsgId(null);
+    }
+  };
+
+  const handleOpenAttachment = async (msgId: string, meta: ContactAttachmentMeta) => {
+    const key = `${msgId}:${meta.id}`;
+    setLoadingAttKey(key);
+    setBanner(null);
+    try {
+      const record = await cutlistFirebaseBridge.getContactAttachment(msgId, meta.id);
+      if (!record || !record.dataUrl) {
+        throw new Error('Nie znaleziono pliku załącznika.');
+      }
+      const blobUrl = dataUrlToSafeBlobUrl(record.dataUrl, record.mimeType);
+      if (!blobUrl) {
+        throw new Error('Nie udało się bezpiecznie otworzyć załącznika.');
+      }
+      setAttPreview((prev) => {
+        if (prev?.blobUrl) URL.revokeObjectURL(prev.blobUrl);
+        return {
+          name: record.name || meta.name,
+          mimeType: record.mimeType || meta.mimeType,
+          sizeBytes: record.sizeBytes || meta.sizeBytes,
+          blobUrl,
+        };
+      });
+    } catch (err) {
+      setBanner({
+        text: (err as Error)?.message || 'Nie udało się pobrać załącznika.',
+        kind: 'error',
+      });
+    } finally {
+      setLoadingAttKey(null);
+    }
+  };
+
   if (!adminUser) {
     return (
       <div id="loginScreen" className="login-wrap">
@@ -193,6 +298,7 @@ export function AdminApp() {
 
   const activeCount = allowedUsers.filter((u) => u.active).length;
   const blockedCount = allowedUsers.length - activeCount;
+  const openMsgCount = messages.filter((m) => m.status !== 'done').length;
 
   return (
     <main className="page" id="adminPage">
@@ -228,8 +334,10 @@ export function AdminApp() {
           <strong className="summary-value">{usersLoading ? '—' : blockedCount}</strong>
         </div>
         <div className="summary-card">
-          <span className="summary-label">Wiadomości kontaktowe</span>
-          <strong className="summary-value">{messagesLoaded ? messages.length : '—'}</strong>
+          <span className="summary-label">Wiadomości kontaktowe (do zrobienia)</span>
+          <strong className="summary-value">
+            {messagesLoaded ? `${openMsgCount} / ${messages.length}` : '—'}
+          </strong>
         </div>
       </section>
 
@@ -341,38 +449,142 @@ export function AdminApp() {
               <tr>
                 <th>Data</th>
                 <th>Nadawca</th>
-                <th>Treść</th>
+                <th>Treść i załączniki</th>
+                <th>Status</th>
+                <th>Akcje</th>
               </tr>
             </thead>
             <tbody>
               {!messagesLoaded ? (
                 <tr>
-                  <td colSpan={3} className="empty">
-                    Brak wiadomości.
+                  <td colSpan={5} className="empty">
+                    Ładowanie wiadomości…
                   </td>
                 </tr>
               ) : !messages.length ? (
                 <tr>
-                  <td colSpan={3} className="empty">
+                  <td colSpan={5} className="empty">
                     Brak wiadomości.
                   </td>
                 </tr>
               ) : (
-                messages.map((msg) => (
-                  <tr key={msg.id}>
-                    <td style={{ whiteSpace: 'nowrap' }}>{formatPlDate(msg.createdAt)}</td>
-                    <td>
-                      <strong>{msg.name || '—'}</strong>
-                      <div className="muted">{msg.email}</div>
-                    </td>
-                    <td style={{ whiteSpace: 'pre-wrap', maxWidth: '520px' }}>{msg.message}</td>
-                  </tr>
-                ))
+                messages.map((msg) => {
+                  const isDone = msg.status === 'done';
+                  const isBusy = busyMsgId === msg.id;
+                  return (
+                    <tr key={msg.id} className={isDone ? 'msg-row-done' : ''}>
+                      <td style={{ whiteSpace: 'nowrap' }}>{formatPlDate(msg.createdAt)}</td>
+                      <td>
+                        <strong>{msg.name || '—'}</strong>
+                        <div className="muted">{msg.email}</div>
+                      </td>
+                      <td style={{ maxWidth: '460px' }}>
+                        <div className="msg-text" style={{ whiteSpace: 'pre-wrap' }}>
+                          {msg.message}
+                        </div>
+                        {Array.isArray(msg.attachmentsMeta) && msg.attachmentsMeta.length > 0 && (
+                          <div className="att-list">
+                            {msg.attachmentsMeta.map((att) => {
+                              const attKey = `${msg.id}:${att.id}`;
+                              const isLoading = loadingAttKey === attKey;
+                              const isPdf = att.mimeType === 'application/pdf';
+                              return (
+                                <button
+                                  key={att.id}
+                                  type="button"
+                                  className="att-chip"
+                                  disabled={isLoading}
+                                  title={`Otwórz załącznik: ${att.name}`}
+                                  onClick={() => void handleOpenAttachment(msg.id, att)}
+                                >
+                                  <span>{isPdf ? 'PDF' : 'IMG'}</span>
+                                  <span className="att-chip-name">
+                                    {isLoading ? 'Ładowanie…' : att.name}
+                                  </span>
+                                  <span className="att-chip-size">{formatBytes(att.sizeBytes)}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </td>
+                      <td>
+                        <span className={`status ${isDone ? 'done' : 'open'}`}>
+                          {isDone ? 'Zrobiona' : 'Nowa'}
+                        </span>
+                      </td>
+                      <td>
+                        <div className="action-group">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleToggleMessageStatus(msg)}
+                          >
+                            {isDone ? 'Cofnij' : 'Zrobione'}
+                          </button>
+                          <button
+                            type="button"
+                            className="danger"
+                            disabled={isBusy}
+                            onClick={() => void handleDeleteMessage(msg)}
+                          >
+                            Usuń
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
         </div>
       </section>
+
+      {attPreview && (
+        <div
+          className="att-modal-overlay"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeAttPreview();
+          }}
+        >
+          <section className="att-modal-box" role="dialog" aria-modal="true" aria-label={attPreview.name}>
+            <div className="att-modal-header">
+              <div className="att-modal-title" title={attPreview.name}>
+                {attPreview.name} ({formatBytes(attPreview.sizeBytes)})
+              </div>
+              <div className="att-modal-actions">
+                <a
+                  href={attPreview.blobUrl}
+                  download={attPreview.name}
+                  className="btn-link"
+                >
+                  Pobierz
+                </a>
+                <button type="button" onClick={closeAttPreview}>
+                  Zamknij
+                </button>
+              </div>
+            </div>
+            <div className="att-modal-body">
+              {attPreview.mimeType === 'application/pdf' ? (
+                <iframe
+                  src={attPreview.blobUrl}
+                  title={attPreview.name}
+                  className="att-modal-pdf"
+                />
+              ) : (
+                <img
+                  src={attPreview.blobUrl}
+                  alt={attPreview.name}
+                  className="att-modal-img"
+                />
+              )}
+            </div>
+          </section>
+        </div>
+      )}
     </main>
   );
 }

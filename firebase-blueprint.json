@@ -75,15 +75,35 @@
     },
     "ContactMessage": {
       "title": "ContactMessage",
-      "description": "Contact form submission readable only by admin.",
+      "description": "Contact form submission readable and manageable only by admin.",
       "type": "object",
       "properties": {
         "name": { "type": "string", "maxLength": 100 },
         "email": { "type": "string", "minLength": 3, "maxLength": 254 },
         "message": { "type": "string", "minLength": 1, "maxLength": 5000 },
+        "status": { "type": "string", "enum": ["open", "done"] },
+        "attachmentCount": { "type": "number" },
+        "attachmentsMeta": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "email", "message", "status", "attachmentCount", "createdAt"]
+    },
+    "ContactAttachment": {
+      "title": "ContactAttachment",
+      "description": "Bounded image or PDF attachment belonging to a contact message, readable and deletable only by admin.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "mimeType": {
+          "type": "string",
+          "enum": ["image/png", "image/jpeg", "image/webp", "image/gif", "application/pdf"]
+        },
+        "sizeBytes": { "type": "number" },
+        "dataUrl": { "type": "string", "minLength": 30, "maxLength": 900000 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["name", "email", "message", "createdAt"]
+      "required": ["name", "mimeType", "sizeBytes", "dataUrl", "createdAt"]
     }
   },
   "firestore": {
@@ -109,7 +129,11 @@
     },
     "/contactMessages/{messageId}": {
       "schema": { "$ref": "#/entities/ContactMessage" },
-      "description": "Publicly creatable contact form messages readable only by admin."
+      "description": "Publicly creatable contact form messages readable, updatable (status), and deletable only by admin."
+    },
+    "/contactMessages/{messageId}/attachments/{attachmentId}": {
+      "schema": { "$ref": "#/entities/ContactAttachment" },
+      "description": "Image/PDF attachments created with a contact message; readable and deletable only by admin."
     }
   }
 }

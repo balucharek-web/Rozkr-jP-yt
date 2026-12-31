@@ -158,7 +158,12 @@ export function App() {
       />
 
       <HelpModal open={helpOpen} onClose={() => setHelpOpen(false)} />
-      <ContactModal open={contactOpen} onClose={() => setContactOpen(false)} />
+      <ContactModal
+        open={contactOpen}
+        defaultEmail={user?.email || ''}
+        defaultName={user?.displayName || ''}
+        onClose={() => setContactOpen(false)}
+      />
       <PrivacyModal open={privacyOpen} onClose={() => setPrivacyOpen(false)} />
 
       <AccountModal

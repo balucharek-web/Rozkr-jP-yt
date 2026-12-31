@@ -92,11 +92,35 @@ service cloud.firestore {
 
     function isValidContactMessage(data) {
       return data.keys().hasAll(['name', 'email', 'message', 'createdAt'])
-        && data.keys().hasOnly(['name', 'email', 'message', 'createdAt'])
+        && data.keys().hasOnly([
+          'name', 'email', 'message', 'status',
+          'attachmentCount', 'attachmentsMeta', 'createdAt', 'updatedAt'
+        ])
         && data.name is string && data.name.size() <= 100
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
         && data.email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$')
         && data.message is string && data.message.size() >= 1 && data.message.size() <= 5000
+        && (!('status' in data.keys()) || (data.status is string && data.status in ['open', 'done']))
+        && (!('attachmentCount' in data.keys()) || (data.attachmentCount is number && data.attachmentCount >= 0 && data.attachmentCount <= 3))
+        && (!('attachmentsMeta' in data.keys()) || (
+          data.attachmentsMeta is list
+          && data.attachmentsMeta.size() <= 3
+          && (data.attachmentsMeta.size() == 0 || data.attachmentsMeta[0] is map)
+        ))
+        && data.createdAt is timestamp
+        && (!('updatedAt' in data.keys()) || data.updatedAt is timestamp);
+    }
+
+    function isValidContactAttachment(data) {
+      return data.keys().hasAll(['name', 'mimeType', 'sizeBytes', 'dataUrl', 'createdAt'])
+        && data.keys().hasOnly(['name', 'mimeType', 'sizeBytes', 'dataUrl', 'createdAt'])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.mimeType is string && data.mimeType in [
+          'image/png', 'image/jpeg', 'image/webp', 'image/gif', 'application/pdf'
+        ]
+        && data.sizeBytes is number && data.sizeBytes >= 1 && data.sizeBytes <= 650000
+        && data.dataUrl is string && data.dataUrl.size() >= 30 && data.dataUrl.size() <= 900000
+        && data.dataUrl[0:('data:' + data.mimeType + ';base64,').size()] == ('data:' + data.mimeType + ';base64,')
         && data.createdAt is timestamp;
     }
 
@@ -109,7 +133,6 @@ service cloud.firestore {
 
     // ── /allowedUsers/{emailHash} (invite-only allowlist) ─────────────────
     match /allowedUsers/{emailHash} {
-      // Admin can read any entry; regular verified user can only read their own record
       allow get: if isVerified() && isValidId(emailHash)
         && (isAdmin() || (resource != null && existing().email.lower() == request.auth.token.email.lower()));
       allow list: if isAdmin();
@@ -193,14 +216,43 @@ service cloud.firestore {
       allow delete: if isValidId(projectId) && (isOwner(existing().ownerId) || isAdmin());
     }
 
-    // ── /contactMessages/{messageId} (public create, admin read) ──────────
+    // ── /contactMessages/{messageId} (public create, admin manage) ────────
     match /contactMessages/{messageId} {
       allow get: if isValidId(messageId) && isAdmin();
       allow list: if isAdmin();
       allow create: if isValidId(messageId)
         && isValidContactMessage(incoming())
+        && incoming().keys().hasAll(['name', 'email', 'message', 'status', 'attachmentCount', 'attachmentsMeta', 'createdAt'])
+        && incoming().status == 'open'
+        && incoming().attachmentCount == incoming().attachmentsMeta.size()
+        && !('updatedAt' in incoming().keys())
         && incoming().createdAt == request.time;
-      allow update, delete: if isValidId(messageId) && isAdmin();
+      allow update: if isValidId(messageId)
+        && isValidContactMessage(incoming())
+        && isAdmin()
+        && incoming().name == existing().name
+        && incoming().email == existing().email
+        && incoming().message == existing().message
+        && incoming().createdAt == existing().createdAt
+        && incoming().status in ['open', 'done']
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isValidId(messageId) && isAdmin();
+
+      // ── /contactMessages/{messageId}/attachments/{attachmentId} ─────────
+      match /attachments/{attachmentId} {
+        allow get: if isValidId(messageId) && isValidId(attachmentId) && isAdmin()
+          && exists(/databases/$(database)/documents/contactMessages/$(messageId));
+        allow list: if isAdmin()
+          && exists(/databases/$(database)/documents/contactMessages/$(messageId));
+        allow create: if isValidId(messageId) && isValidId(attachmentId)
+          && isValidContactAttachment(incoming())
+          && incoming().createdAt == request.time
+          && !exists(/databases/$(database)/documents/contactMessages/$(messageId))
+          && existsAfter(/databases/$(database)/documents/contactMessages/$(messageId));
+        allow update: if false;
+        allow delete: if isValidId(messageId) && isValidId(attachmentId) && isAdmin();
+      }
     }
   }
 }
