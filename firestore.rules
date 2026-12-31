@@ -249,7 +249,8 @@ service cloud.firestore {
           && isValidContactAttachment(incoming())
           && incoming().createdAt == request.time
           && !exists(/databases/$(database)/documents/contactMessages/$(messageId))
-          && existsAfter(/databases/$(database)/documents/contactMessages/$(messageId));
+          && existsAfter(/databases/$(database)/documents/contactMessages/$(messageId))
+          && getAfter(/databases/$(database)/documents/contactMessages/$(messageId)).data.attachmentCount >= 1;
         allow update: if false;
         allow delete: if isValidId(messageId) && isValidId(attachmentId) && isAdmin();
       }

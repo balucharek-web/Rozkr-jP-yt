@@ -228,25 +228,33 @@ export async function submitContactMessage(payload: {
       return { ok: false as const };
     });
 
-  // Optional SMTP relay when running with local Express preview server (metadata only)
-  const restTask = fetch('./api/contact', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      name,
-      email,
-      message:
-        attachments.length > 0
-          ? `${message}\n\n[Załączniki: ${attachments.map((a) => `${a.name} (${formatBytes(a.sizeBytes)})`).join(', ')}]`
-          : message,
-    }),
-  })
-    .then(async (res) => {
-      if (!res.ok) return { ok: false as const };
-      const data = (await res.json()) as { ok?: boolean; error?: string };
-      return { ok: Boolean(data.ok), error: data.error };
-    })
-    .catch(() => ({ ok: false as const }));
+  // Optional SMTP relay only when running behind the Express server (metadata only)
+  const hasBackendApi =
+    typeof window !== 'undefined' &&
+    (window.location.hostname === 'localhost' ||
+      window.location.hostname === '127.0.0.1' ||
+      window.location.hostname.endsWith('.run.app'));
+
+  const restTask: Promise<{ ok: boolean; error?: string }> = hasBackendApi
+    ? fetch('./api/contact', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name,
+          email,
+          message:
+            attachments.length > 0
+              ? `${message}\n\n[Załączniki: ${attachments.map((a) => `${a.name} (${formatBytes(a.sizeBytes)})`).join(', ')}]`
+              : message,
+        }),
+      })
+        .then(async (res) => {
+          if (!res.ok) return { ok: false };
+          const data = (await res.json()) as { ok?: boolean; error?: string };
+          return { ok: Boolean(data.ok), error: data.error };
+        })
+        .catch(() => ({ ok: false }))
+    : Promise.resolve({ ok: false });
 
   const [fbRes, restRes] = await Promise.all([firestoreTask, restTask]);
   if (fbRes.ok || restRes.ok) {
@@ -254,6 +262,6 @@ export async function submitContactMessage(payload: {
   }
   return {
     ok: false,
-    error: ('error' in restRes && restRes.error) || 'Nie udało się wysłać wiadomości.',
+    error: restRes.error || 'Nie udało się wysłać wiadomości.',
   };
 }

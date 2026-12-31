@@ -85,7 +85,7 @@ export default defineConfig(() => {
           name: 'Konfigurator Rozkroju Płyt',
           short_name: 'Rozkrój Płyt',
           description:
-            'Profesjonalny konfigurator rozkroju płyt meblowych (strict 2-stage) z trybem offline, kalkulatorem kosztów i etykietami PDF.',
+            'Profesjonalny konfigurator rozkroju płyt meblowych (strict 2-stage) z trybem offline, wieloma materiałami, kompensacją okleiny i etykietami PDF.',
           start_url: './',
           scope: './',
           display: 'standalone',
@@ -181,6 +181,11 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, { recursive: true, force: true });
           }
+          // Never publish chat screenshot uploads into production dist/ (e.g. GitHub Pages)
+          const distAiStudioAssets = path.resolve(distDir, 'assets', 'aistudio');
+          if (fs.existsSync(distAiStudioAssets)) {
+            fs.rmSync(distAiStudioAssets, { recursive: true, force: true });
+          }
         },
       },
     ],
@@ -200,6 +205,13 @@ export default defineConfig(() => {
         input: {
           main: path.resolve(__dirname, 'index.html'),
           admin: path.resolve(__dirname, 'admin.html'),
+        },
+        output: {
+          manualChunks(id) {
+            if (id.includes('node_modules/firebase') || id.includes('node_modules/@firebase')) {
+              return 'firebase';
+            }
+          },
         },
       },
     },

@@ -4199,10 +4199,13 @@ sheet.levels = rest.sheets[0].levels || [];
 }
 function chooseBetterResult(a, b) {
   if (!b) return a;
+  if (!a) return b;
+  const skippedA = Math.max(0, Number(a.skipped) || 0);
+  const skippedB = Math.max(0, Number(b.skipped) || 0);
+  if (skippedB < skippedA) return b;
+  if (skippedA < skippedB) return a;
   if (b.sheets.length < a.sheets.length) return b;
   if (b.sheets.length > a.sheets.length) return a;
-  if (b.skipped < a.skipped) return b;
-  if (a.skipped < b.skipped) return a;
 
   // BIAS: gdy kandydaci dają taki sam wynik podstawowy (liczba płyt + skipped),
   // wolimy układ ze ścisłym 2-etapowym planem cięć (jak Cutlist).
@@ -4245,8 +4248,9 @@ function guillotinePack(itemsToPlace, sw, sh, kerf) {
     for (let i = 0; i < freeRects.length; i++) {
       const fr = freeRects[i];
       
-      const needsKerfRight = (fr.x + rw < sw - 0.1);
-      const needsKerfBottom = (fr.y + rh < sh - 0.1);
+      const kerfEdgeEps = Math.max(DIM_EPS, 0.01);
+      const needsKerfRight = (fr.x + rw < sw - kerfEdgeEps);
+      const needsKerfBottom = (fr.y + rh < sh - kerfEdgeEps);
       
       const effectiveW = rw + (needsKerfRight ? kerf : 0);
       const effectiveH = rh + (needsKerfBottom ? kerf : 0);
@@ -4280,7 +4284,8 @@ function guillotinePack(itemsToPlace, sw, sh, kerf) {
     const rightX = placedRect.x + placedRect.effectiveW;
     const bottomY = placedRect.y + placedRect.effectiveH;
     
-    if (rightX < fr.x + fr.w - 0.1) {
+    const kerfSplitEps = Math.max(DIM_EPS, 0.01);
+    if (rightX < fr.x + fr.w - kerfSplitEps) {
       newRects.push({
         x: rightX,
         y: fr.y,
@@ -4289,7 +4294,7 @@ function guillotinePack(itemsToPlace, sw, sh, kerf) {
       });
     }
     
-    if (bottomY < fr.y + fr.h - 0.1) {
+    if (bottomY < fr.y + fr.h - kerfSplitEps) {
       newRects.push({
         x: fr.x,
         y: bottomY,
@@ -4311,6 +4316,7 @@ function guillotinePack(itemsToPlace, sw, sh, kerf) {
   
   function mergeFreeRects() {
     let merged = true;
+    const mergeEps = Math.max(DIM_EPS, 0.01);
     while (merged) {
       merged = false;
       for (let i = 0; i < freeRects.length && !merged; i++) {
@@ -4318,12 +4324,12 @@ function guillotinePack(itemsToPlace, sw, sh, kerf) {
           const a = freeRects[i];
           const b = freeRects[j];
           
-          if (Math.abs(a.x - b.x) < 0.1 && Math.abs(a.w - b.w) < 0.1) {
-            if (Math.abs(a.y + a.h - b.y) < 0.1) {
+          if (Math.abs(a.x - b.x) < mergeEps && Math.abs(a.w - b.w) < mergeEps) {
+            if (Math.abs(a.y + a.h - b.y) < mergeEps) {
               a.h = a.h + b.h;
               freeRects.splice(j, 1);
               merged = true;
-            } else if (Math.abs(b.y + b.h - a.y) < 0.1) {
+            } else if (Math.abs(b.y + b.h - a.y) < mergeEps) {
               a.y = b.y;
               a.h = a.h + b.h;
               freeRects.splice(j, 1);
@@ -4331,12 +4337,12 @@ function guillotinePack(itemsToPlace, sw, sh, kerf) {
             }
           }
           
-          if (!merged && Math.abs(a.y - b.y) < 0.1 && Math.abs(a.h - b.h) < 0.1) {
-            if (Math.abs(a.x + a.w - b.x) < 0.1) {
+          if (!merged && Math.abs(a.y - b.y) < mergeEps && Math.abs(a.h - b.h) < mergeEps) {
+            if (Math.abs(a.x + a.w - b.x) < mergeEps) {
               a.w = a.w + b.w;
               freeRects.splice(j, 1);
               merged = true;
-            } else if (Math.abs(b.x + b.w - a.x) < 0.1) {
+            } else if (Math.abs(b.x + b.w - a.x) < mergeEps) {
               a.x = b.x;
               a.w = a.w + b.w;
               freeRects.splice(j, 1);
@@ -4351,8 +4357,8 @@ function guillotinePack(itemsToPlace, sw, sh, kerf) {
       for (let j = 0; j < freeRects.length; j++) {
         if (i === j) continue;
         const b = freeRects[j];
-        if (a.x >= b.x - 0.1 && a.y >= b.y - 0.1 && 
-            a.x + a.w <= b.x + b.w + 0.1 && a.y + a.h <= b.y + b.h + 0.1 &&
+        if (a.x >= b.x - mergeEps && a.y >= b.y - mergeEps && 
+            a.x + a.w <= b.x + b.w + mergeEps && a.y + a.h <= b.y + b.h + mergeEps &&
             (a.w * a.h < b.w * b.h)) {
           return false;
         }
@@ -4805,12 +4811,16 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
     const hasLeadingWaste = leadingWasteGapU > minWasteGapU;
     const hasTrailingWaste = trailingWasteGapU > minWasteGapU;
 
-    // Oceń użyteczność prostokąta odpadu: krótki bok × pole (promuje szerokie, użytkowe resztki zamiast wąskich pasków)
+    // Oceń użyteczność prostokąta odpadu: krótki bok × pole z ciągłą karą poniżej d_min = 150 mm
+    // (promuje zwarte, użytkowe resztki jak 400×300 zamiast długich wąskich pasków jak 2800×120)
+    const MIN_USABLE_REMNANT_MM = 150;
     const wasteUtilityScore = (gapU, lenU) => {
       const g = Math.max(0, fromU(gapU));
       const l = Math.max(0, fromU(lenU));
       if (g <= 0 || l <= 0) return 0;
-      return Math.min(g, l) * g * l;
+      const shortSide = Math.min(g, l);
+      const usableFactor = Math.min(1, shortSide / MIN_USABLE_REMNANT_MM);
+      return usableFactor * usableFactor * shortSide * g * l;
     };
 
     // Jeśli na osi PROSTOPADŁEJ do wybranego kierunku istnieje czysty pełny pas odpadu przy krawędzi
@@ -6255,23 +6265,23 @@ function compareCarpenterPreference(reference, candidate) {
   const ref = computeCarpenterPreferenceSnapshot(reference);
   const cand = computeCarpenterPreferenceSnapshot(candidate);
   const comparisons = [
-    [cand.panelSawPenalty - ref.panelSawPenalty, 0.000001],
-    [cand.nonStrictSheetCount - ref.nonStrictSheetCount, 0.000001],
-    [ref.strictSheetCount - cand.strictSheetCount, 0.000001],
-    [cand.workshopNegative - ref.workshopNegative, 0.000001],
-    [ref.workshopPositive - cand.workshopPositive, 0.000001],
-    [cand.stripMixPenalty - ref.stripMixPenalty, 0.000001],
-    [ref.stripPurityScore - cand.stripPurityScore, 0.000001],
-    [cand.orientationMixPenalty - ref.orientationMixPenalty, 0.000001],
-    [cand.setups - ref.setups, 0.000001],
-    [cand.directionChanges - ref.directionChanges, 0.000001],
-    [cand.cutSteps - ref.cutSteps, 0.000001],
-    [cand.cutLengthMm - ref.cutLengthMm, 0.000001],
-    [ref.concentrationScore - cand.concentrationScore, 0.000001],
-    [ref.seriesScore - cand.seriesScore, 0.000001],
-    [ref.remnantScore - cand.remnantScore, 0.000001],
-    [cand.wasteArea - ref.wasteArea, 0.000001],
-    [cand.scrapArea - ref.scrapArea, 0.000001]
+    [cand.panelSawPenalty - ref.panelSawPenalty, 0.01],
+    [cand.nonStrictSheetCount - ref.nonStrictSheetCount, 0.5],
+    [ref.strictSheetCount - cand.strictSheetCount, 0.5],
+    [cand.workshopNegative - ref.workshopNegative, 0.01],
+    [ref.workshopPositive - cand.workshopPositive, 0.01],
+    [cand.stripMixPenalty - ref.stripMixPenalty, 0.01],
+    [ref.stripPurityScore - cand.stripPurityScore, 0.01],
+    [cand.orientationMixPenalty - ref.orientationMixPenalty, 0.01],
+    [cand.setups - ref.setups, 0.5],
+    [cand.directionChanges - ref.directionChanges, 0.5],
+    [cand.cutSteps - ref.cutSteps, 0.5],
+    [cand.cutLengthMm - ref.cutLengthMm, 1.0],
+    [ref.concentrationScore - cand.concentrationScore, 0.01],
+    [ref.seriesScore - cand.seriesScore, 0.01],
+    [ref.remnantScore - cand.remnantScore, 0.01],
+    [cand.wasteArea - ref.wasteArea, 100.0],
+    [cand.scrapArea - ref.scrapArea, 100.0]
   ];
   for (const [diff, threshold] of comparisons) {
     if (Math.abs(diff) > threshold) return diff < 0 ? 1 : -1;
@@ -6288,11 +6298,10 @@ function compareStrict2StageResults(a, b) {
   if (skippedB !== skippedA) return (skippedB < skippedA) ? b : a;
 
   // Panel-saw friendly preference:
-  // 1) fewer skipped
-  // 2) lower total waste
-  // 3) fewer sheets
-  // 4) lower scrap
-  // 5) tighter concentration / simpler production
+  // 1) fewer skipped (dopuszczalność zawsze nadrzędna)
+  // 2) dla trybów stolarskich przy równej liczbie płyt: compareCarpenterPreference
+  // 3) mniej płyt
+  // 4) kryteria specyficzne dla celu (sheets / waste / remnants / production)
   const target = getOptimizationTarget();
   const wasteA = (typeof a.totalWasteArea === 'number') ? a.totalWasteArea : 0;
   const wasteB = (typeof b.totalWasteArea === 'number') ? b.totalWasteArea : 0;
@@ -6310,7 +6319,10 @@ function compareStrict2StageResults(a, b) {
   if (target !== 'production') {
     const familyPriorityA = getSolverFamilyPriority(a);
     const familyPriorityB = getSolverFamilyPriority(b);
-    if (familyPriorityB !== familyPriorityA) return (familyPriorityB < familyPriorityA) ? b : a;
+    // Priorytet rodziny solvera rozstrzyga tylko remisy w łącznym odpadzie (tolerancja 1 cm² = 100 mm²).
+    if (familyPriorityB !== familyPriorityA && Math.abs(wasteB - wasteA) <= 100) {
+      return (familyPriorityB < familyPriorityA) ? b : a;
+    }
   }
 
   const scrapA = (typeof a.totalScrapArea === 'number') ? a.totalScrapArea : (a.totalWasteArea || 0);
@@ -10773,10 +10785,11 @@ function optimizedMultiStrategy(itemsToPlace, sw, sh, kerf) {
         }
       });
     }
-    const baseStrictVariantLimit = itemCount > 48 ? 2 : (itemCount > 24 ? 3 : 4);
+    // Odblokuj 5. wariant 'compact-fill' dla małych/średnich zleceń (<= 24 elementów)
+    const baseStrictVariantLimit = itemCount > 48 ? 2 : (itemCount > 24 ? 3 : 5);
     const strictVariantLimit = strictDeepMode
       ? baseStrictVariantLimit
-      : Math.min(baseStrictVariantLimit, strictSearchMode === 'fast' ? 1 : (itemCount > 24 ? 2 : 3));
+      : Math.min(baseStrictVariantLimit, strictSearchMode === 'fast' ? 1 : (itemCount > 24 ? 2 : (allStrictVariantDefs.length >= 5 && itemCount <= 20 ? 4 : 3)));
     const strictVariantDefs = allStrictVariantDefs.slice(0, strictVariantLimit);
 
     const buildStrictCandidate = (items, firstStage, variantDef) => {
@@ -13761,6 +13774,500 @@ function localImproveStrictMultiSheetSolution(baseResult, allItems, allSheetType
   return finishLocalImprove(summarizeOptimizationResult(current, current.originalSheetsCount));
 }
 
+// Matematyczne dolne oszacowanie L0 z dokładnym uwzględnieniem rzazu (kerf) i trimu.
+// Twierdzenie: rozszerzając każdą formatkę o +k w prawo i w dół otrzymujemy rozłączne prostokąty
+// mieszczące się w arkuszu (W_eff + k) × (H_eff + k), więc L0 nigdy nie zawyża wymaganej liczby płyt.
+function computeCuttingLowerBounds(itemsToPlace, sheetTypes, kerf, trimMm = 0) {
+  const F = DIM_ROUND_FACTOR;
+  const toU = (mm) => Math.round(Math.max(0, Number(mm) || 0) * F);
+  const kerfU = toU(kerf);
+  const trimU = toU(trimMm);
+
+  const validItems = Array.isArray(itemsToPlace) ? itemsToPlace.filter(Boolean) : [];
+  const validSheets = Array.isArray(sheetTypes) ? sheetTypes.filter(s => s && (Number(s.w) || 0) > 0 && (Number(s.h) || 0) > 0) : [];
+  if (validItems.length === 0 || validSheets.length === 0) {
+    return {
+      areaLowerBoundL0: 0,
+      lowerBoundSheets: 0,
+      totalItemAreaMm2: 0,
+      totalItemPaddedAreaMm2: 0,
+      largestSheetPaddedAreaMm2: 0,
+      allUniformSheets: false,
+      allItemsFitSingleSheetByArea: validItems.length === 0
+    };
+  }
+
+  let totalItemAreaU2 = 0;
+  let totalItemPaddedAreaU2 = 0;
+  let maxItemPaddedAreaU2 = 0;
+  for (const item of validItems) {
+    const wU = toU(item.w);
+    const hU = toU(item.h);
+    const areaU2 = wU * hU;
+    const paddedU2 = (wU + kerfU) * (hU + kerfU);
+    totalItemAreaU2 += areaU2;
+    totalItemPaddedAreaU2 += paddedU2;
+    if (paddedU2 > maxItemPaddedAreaU2) maxItemPaddedAreaU2 = paddedU2;
+  }
+
+  const sheetPaddedAreasU2 = validSheets
+    .map(s => {
+      const usableWU = Math.max(0, toU(s.w) - 2 * trimU);
+      const usableHU = Math.max(0, toU(s.h) - 2 * trimU);
+      if (usableWU <= 0 || usableHU <= 0) return 0;
+      return (usableWU + kerfU) * (usableHU + kerfU);
+    })
+    .sort((a, b) => b - a);
+
+  const largestSheetPaddedU2 = sheetPaddedAreasU2[0] || 0;
+  const firstSheet = validSheets[0];
+  const allUniformSheets = validSheets.every(s =>
+    Math.abs((Number(s.w) || 0) - (Number(firstSheet.w) || 0)) <= 0.01 &&
+    Math.abs((Number(s.h) || 0) - (Number(firstSheet.h) || 0)) <= 0.01
+  );
+
+  let areaLowerBoundL0 = 0;
+  if (largestSheetPaddedU2 > 0) {
+    if (allUniformSheets) {
+      areaLowerBoundL0 = Math.ceil(totalItemPaddedAreaU2 / largestSheetPaddedU2);
+    } else {
+      let coveredU2 = 0;
+      for (let i = 0; i < sheetPaddedAreasU2.length; i++) {
+        if (sheetPaddedAreasU2[i] <= 0) break;
+        coveredU2 += sheetPaddedAreasU2[i];
+        areaLowerBoundL0 = i + 1;
+        if (coveredU2 >= totalItemPaddedAreaU2) break;
+      }
+      if (coveredU2 < totalItemPaddedAreaU2) {
+        areaLowerBoundL0 = sheetPaddedAreasU2.length + Math.ceil((totalItemPaddedAreaU2 - coveredU2) / largestSheetPaddedU2);
+      }
+    }
+  }
+
+  const invF2 = 1 / (F * F);
+  return {
+    areaLowerBoundL0,
+    lowerBoundSheets: areaLowerBoundL0,
+    totalItemAreaMm2: Math.round(totalItemAreaU2 * invF2),
+    totalItemPaddedAreaMm2: Math.round(totalItemPaddedAreaU2 * invF2),
+    largestSheetPaddedAreaMm2: Math.round(largestSheetPaddedU2 * invF2),
+    allUniformSheets,
+    allItemsFitSingleSheetByArea: largestSheetPaddedU2 > 0 && maxItemPaddedAreaU2 <= largestSheetPaddedU2
+  };
+}
+
+// Dokładny 1D Bounded Knapsack / Subset-Sum DP dla pojedynczego pasa (z podziałem binarnym krotności).
+// Działa w jednostkach stałoprzecinkowych (0.01 mm) z automatycznym doborem kroku dla dużych płyt,
+// a następnie weryfikuje dokładną sumę bez zaokrągleń, więc wynik jest zawsze fizycznie wykonalny.
+function solveExact1DStripKnapsack(candidates, capacityMm, kerfMm, options = {}) {
+  const F = DIM_ROUND_FACTOR;
+  const toU = (mm) => Math.round(Math.max(0, Number(mm) || 0) * F);
+  const kerfU = toU(kerfMm);
+  const capRawU = toU(capacityMm);
+  const capPaddedU = capRawU + kerfU;
+
+  const usable = (Array.isArray(candidates) ? candidates : [])
+    .map((c, idx) => {
+      const sizeU = toU(c && c.sizeMm);
+      const count = Math.max(0, Math.floor(Number(c && c.count != null ? c.count : 1) || 0));
+      const value = Number(c && c.value != null ? c.value : (c ? c.sizeMm : 0));
+      return {
+        idx,
+        ref: c,
+        sizeU,
+        paddedU: sizeU + kerfU,
+        count,
+        value: Number.isFinite(value) && value >= 0 ? value : 0
+      };
+    })
+    .filter(c => c.sizeU > 0 && c.count > 0 && c.sizeU <= capRawU + 1);
+
+  if (capRawU <= 0 || usable.length === 0) {
+    return { selected: [], usedMm: 0, leftoverMm: Math.max(0, Number(capacityMm) || 0), totalValue: 0, exact: true };
+  }
+
+  const maxCells = Math.max(500, Math.min(8000, Math.round(Number(options.maxCells) || 4000)));
+  // Wybierz najdokładniejszy krok dzielący dokładnie wszystkie wymiary i pojemność
+  const allIntegers = capPaddedU % F === 0 && usable.every(u => u.paddedU % F === 0);
+  let stepU = 1;
+  if (allIntegers && Math.ceil(capPaddedU / F) <= maxCells) {
+    stepU = F; // 1 mm -> 100% dokładne DP
+  } else if (Math.ceil(capPaddedU / 10) <= maxCells && capPaddedU % 10 === 0 && usable.every(u => u.paddedU % 10 === 0)) {
+    stepU = 10; // 0.1 mm -> 100% dokładne DP
+  } else if (capPaddedU > maxCells) {
+    stepU = Math.max(1, Math.ceil(capPaddedU / maxCells));
+  }
+  const isExactScale = usable.every(u => u.paddedU % stepU === 0) && (capPaddedU % stepU === 0);
+
+  const capS = Math.floor(capPaddedU / stepU);
+  if (capS <= 0) {
+    return { selected: [], usedMm: 0, leftoverMm: Math.max(0, Number(capacityMm) || 0), totalValue: 0, exact: true };
+  }
+
+  // Binarny podział krotności (O(log q) paczek na grupę)
+  const bundles = [];
+  for (const item of usable) {
+    const wS = isExactScale ? (item.paddedU / stepU) : Math.max(1, Math.ceil(item.paddedU / stepU));
+    if (wS > capS) continue;
+    let rem = item.count;
+    let take = 1;
+    while (rem > 0) {
+      const k = Math.min(take, rem);
+      const bundleWeight = k * wS;
+      if (bundleWeight > capS) break;
+      bundles.push({
+        item,
+        count: k,
+        weight: bundleWeight,
+        value: k * item.value
+      });
+      rem -= k;
+      take *= 2;
+    }
+  }
+
+  if (bundles.length === 0) {
+    return { selected: [], usedMm: 0, leftoverMm: Math.max(0, Number(capacityMm) || 0), totalValue: 0, exact: isExactScale };
+  }
+
+  const dp = new Float64Array(capS + 1);
+  // Tablica historii tylko dla indeksów paczek, które poprawiły stan (ślad pamięciowy minimalny)
+  const prevCap = new Int32Array(bundles.length * (capS + 1));
+  prevCap.fill(-1);
+
+  const rowStride = capS + 1;
+  for (let b = 0; b < bundles.length; b++) {
+    const bw = bundles[b].weight;
+    const bv = bundles[b].value;
+    const rowOffset = b * rowStride;
+    for (let c = capS; c >= bw; c--) {
+      const candVal = dp[c - bw] + bv;
+      if (candVal > dp[c] + 1e-9) {
+        dp[c] = candVal;
+        prevCap[rowOffset + c] = c - bw;
+      }
+    }
+  }
+
+  let bestC = 0;
+  for (let c = 1; c <= capS; c++) {
+    if (dp[c] > dp[bestC] + 1e-9) bestC = c;
+  }
+
+  const countsByIdx = new Map();
+  let curC = bestC;
+  for (let b = bundles.length - 1; b >= 0 && curC > 0; b--) {
+    const prev = prevCap[b * rowStride + curC];
+    if (prev >= 0) {
+      const bundle = bundles[b];
+      countsByIdx.set(bundle.item.idx, (countsByIdx.get(bundle.item.idx) || 0) + bundle.count);
+      curC = prev;
+    }
+  }
+
+  // Weryfikacja dokładnej sumy bez zaokrągleń
+  const selected = [];
+  let sumPaddedU = 0;
+  let totalValue = 0;
+  for (const [idx, count] of countsByIdx.entries()) {
+    const entry = usable.find(u => u.idx === idx);
+    if (!entry || count <= 0) continue;
+    let take = count;
+    while (take > 0 && sumPaddedU + entry.paddedU > capPaddedU + 1) take--;
+    if (take > 0) {
+      sumPaddedU += take * entry.paddedU;
+      totalValue += take * entry.value;
+      selected.push({ ref: entry.ref, count: take });
+    }
+  }
+
+  const usedU = Math.max(0, sumPaddedU - kerfU);
+  const usedMm = usedU / F;
+  return {
+    selected,
+    usedMm,
+    leftoverMm: Math.max(0, (capRawU - usedU) / F),
+    totalValue,
+    exact: isExactScale
+  };
+}
+
+// Addytywny przebieg wieloarkuszowy (Gilmore-Gomory / exact 1D strip knapsack DP)
+// dla jednolitych arkuszy i zleceń z powtarzającymi się formatkami.
+// Nigdy nie pogarsza wyniku — konkuruje z głównym solverem przez compareStrict2StageResults.
+function runExactPatternMultiSheetPass(itemsToPlace, sheetTypes, kerf, trimMm, deadlineMs) {
+  if (!Array.isArray(itemsToPlace) || itemsToPlace.length < 12) return null;
+  if (!Array.isArray(sheetTypes) || sheetTypes.length < 2) return null;
+  if (typeof deadlineMs === 'number' && isSolverTimeBudgetExpired(deadlineMs)) return null;
+
+  const firstSheet = sheetTypes[0];
+  if (!firstSheet || !(firstSheet.w > 0) || !(firstSheet.h > 0)) return null;
+  const allUniform = sheetTypes.every(s =>
+    s &&
+    Math.abs((Number(s.w) || 0) - (Number(firstSheet.w) || 0)) <= 0.01 &&
+    Math.abs((Number(s.h) || 0) - (Number(firstSheet.h) || 0)) <= 0.01
+  );
+  if (!allUniform) return null;
+
+  const sw = roundDim(firstSheet.w);
+  const sh = roundDim(firstSheet.h);
+  const trim = roundDim(Math.max(0, Number(trimMm) || 0));
+  const usableW = roundDim(sw - 2 * trim);
+  const usableH = roundDim(sh - 2 * trim);
+  const k = roundDim(Math.max(0, Number(kerf) || 0));
+  if (usableW <= 0 || usableH <= 0) return null;
+
+  const lbs = computeCuttingLowerBounds(itemsToPlace, sheetTypes, k, trim);
+  if (lbs.areaLowerBoundL0 < 2) return null;
+
+  const canRotateItem = (item) => {
+    if (!sheetGrainEnabled) return true;
+    return !item.grain || item.grain === 'any' || item.grain === 'none';
+  };
+
+  const getPlacedDims = (item, rotate) => {
+    const base = getItemPlacementDims(item, sheetGrainDirection);
+    if (rotate && canRotateItem(item)) return { w: base.h, h: base.w, rotated: !base.rotated };
+    return base;
+  };
+
+  // Zgrupuj identyczne formatki
+  const makeGroupKey = (item) => {
+    const rot = canRotateItem(item);
+    const d1 = rot ? Math.min(roundDim(item.w), roundDim(item.h)) : roundDim(getItemPlacementDims(item, sheetGrainDirection).w);
+    const d2 = rot ? Math.max(roundDim(item.w), roundDim(item.h)) : roundDim(getItemPlacementDims(item, sheetGrainDirection).h);
+    return `${d1}x${d2}|${rot ? 'rot' : 'fix'}`;
+  };
+
+  const groupMap = new Map();
+  for (const item of itemsToPlace) {
+    const key = makeGroupKey(item);
+    if (!groupMap.has(key)) groupMap.set(key, { key, items: [] });
+    groupMap.get(key).items.push(item);
+  }
+  if (groupMap.size > 16) return null;
+
+  // Zbuduj układ jednego arkusza pasami przez dokładny 1D Knapsack DP
+  const buildSingleSheetPattern = (remainingGroups, firstStage, valueMode) => {
+    const isH = firstStage === 'horizontal';
+    const stripCapMm = isH ? usableW : usableH;
+    const stackCapMm = isH ? usableH : usableW;
+    const workCounts = new Map();
+    for (const [key, g] of remainingGroups.entries()) {
+      if (g.items.length > 0) workCounts.set(key, g.items.slice());
+    }
+    const totalRemQty = Array.from(workCounts.values()).reduce((s, arr) => s + arr.length, 0);
+    if (totalRemQty === 0) return null;
+
+    const stripDefs = [];
+    const maxStripsPerSheet = 40;
+    for (let si = 0; si < maxStripsPerSheet; si++) {
+      // Wybierz kandydata wyznaczającego szerokość/wysokość pasa
+      const anchorHeights = new Set();
+      for (const arr of workCounts.values()) {
+        if (!arr || arr.length === 0) continue;
+        const sample = arr[0];
+        const d0 = getPlacedDims(sample, false);
+        const h0 = isH ? d0.h : d0.w;
+        if (h0 <= stackCapMm + DIM_EPS) anchorHeights.add(roundDim(h0));
+        if (canRotateItem(sample)) {
+          const d1 = getPlacedDims(sample, true);
+          const h1 = isH ? d1.h : d1.w;
+          if (h1 <= stackCapMm + DIM_EPS) anchorHeights.add(roundDim(h1));
+        }
+      }
+      if (anchorHeights.size === 0) break;
+
+      let bestStrip = null;
+      let bestStripScore = -Infinity;
+      const sortedHeights = Array.from(anchorHeights).sort((a, b) => b - a).slice(0, 8);
+      for (const bandH of sortedHeights) {
+        const dpCands = [];
+        for (const [key, arr] of workCounts.entries()) {
+          if (!arr || arr.length === 0) continue;
+          const sample = arr[0];
+          const opts = [];
+          const d0 = getPlacedDims(sample, false);
+          opts.push({ sizeAlong: isH ? d0.w : d0.h, sizeAcross: isH ? d0.h : d0.w, rotated: d0.rotated, w: d0.w, h: d0.h });
+          if (canRotateItem(sample)) {
+            const d1 = getPlacedDims(sample, true);
+            if (Math.abs(d1.w - d0.w) > DIM_EPS || Math.abs(d1.h - d0.h) > DIM_EPS) {
+              opts.push({ sizeAlong: isH ? d1.w : d1.h, sizeAcross: isH ? d1.h : d1.w, rotated: d1.rotated, w: d1.w, h: d1.h });
+            }
+          }
+          // Wybierz orientację najlepiej pasującą do bandH (największe wypełnienie pasa)
+          let chosen = null;
+          for (const o of opts) {
+            if (o.sizeAcross <= bandH + DIM_EPS && o.sizeAlong <= stripCapMm + DIM_EPS) {
+              if (!chosen || o.sizeAcross > chosen.sizeAcross + DIM_EPS || (Math.abs(o.sizeAcross - chosen.sizeAcross) <= DIM_EPS && o.sizeAlong < chosen.sizeAlong)) {
+                chosen = o;
+              }
+            }
+          }
+          if (!chosen) continue;
+          const area = chosen.w * chosen.h;
+          const scarcity = valueMode === 'scarcity' ? (1 + 0.65 * (arr.length / Math.max(1, totalRemQty))) : 1;
+          dpCands.push({
+            key,
+            chosen,
+            sizeMm: chosen.sizeAlong,
+            count: arr.length,
+            value: area * scarcity
+          });
+        }
+        if (dpCands.length === 0) continue;
+        const solved = solveExact1DStripKnapsack(dpCands, stripCapMm, k, { maxCells: 3000 });
+        if (!solved || solved.selected.length === 0) continue;
+        const bandArea = Math.max(1, bandH * stripCapMm);
+        let filledArea = 0;
+        let maxActualAcross = 0;
+        for (const s of solved.selected) {
+          filledArea += s.count * s.ref.chosen.w * s.ref.chosen.h;
+          if (s.ref.chosen.sizeAcross > maxActualAcross) maxActualAcross = s.ref.chosen.sizeAcross;
+        }
+        const effectiveBandH = roundDim(maxActualAcross);
+        const effBandArea = Math.max(1, effectiveBandH * stripCapMm);
+        const score = (solved.totalValue / effBandArea) * 100 + (filledArea / bandArea) * 20;
+        if (score > bestStripScore) {
+          bestStripScore = score;
+          bestStrip = {
+            bandSizeMm: effectiveBandH,
+            filledArea,
+            selected: solved.selected
+          };
+        }
+      }
+      if (!bestStrip) break;
+
+      const takenItems = [];
+      for (const s of bestStrip.selected) {
+        const arr = workCounts.get(s.ref.key);
+        if (!arr) continue;
+        for (let t = 0; t < s.count && arr.length > 0; t++) {
+          takenItems.push({ item: arr.shift(), chosen: s.ref.chosen });
+        }
+      }
+      if (takenItems.length === 0) break;
+      stripDefs.push({
+        bandSizeMm: bestStrip.bandSizeMm,
+        filledArea: bestStrip.filledArea,
+        takenItems
+      });
+    }
+
+    if (stripDefs.length === 0) return null;
+    // Złóż pasy w arkusz dokładnym 1D Knapsack DP
+    const stripKnap = solveExact1DStripKnapsack(
+      stripDefs.map((st, idx) => ({ idx, sizeMm: st.bandSizeMm, count: 1, value: st.filledArea })),
+      stackCapMm,
+      k,
+      { maxCells: 2500 }
+    );
+    if (!stripKnap || stripKnap.selected.length === 0) return null;
+
+    const chosenStrips = stripKnap.selected.map(s => stripDefs[s.ref.idx]).filter(Boolean);
+    chosenStrips.sort((a, b) => b.bandSizeMm - a.bandSizeMm);
+
+    const rects = [];
+    const strips = [];
+    const usedIds = new Set();
+    let cursorAcross = trim;
+    for (const st of chosenStrips) {
+      let cursorAlong = trim;
+      const stripRects = [];
+      const subStrips = [];
+      for (const { item, chosen } of st.takenItems) {
+        const x = roundDim(isH ? cursorAlong : cursorAcross);
+        const y = roundDim(isH ? cursorAcross : cursorAlong);
+        const placedRect = {
+          ...item,
+          x,
+          y,
+          w: roundDim(chosen.w),
+          h: roundDim(chosen.h),
+          rotated: !!chosen.rotated
+        };
+        rects.push(placedRect);
+        stripRects.push(placedRect);
+        subStrips.push({
+          start: roundDim(cursorAlong - trim),
+          size: roundDim(chosen.sizeAlong),
+          rects: [placedRect]
+        });
+        usedIds.add(item.id);
+        cursorAlong = roundDim(cursorAlong + chosen.sizeAlong + k);
+      }
+      strips.push({
+        start: roundDim(cursorAcross - trim),
+        size: roundDim(st.bandSizeMm),
+        rects: stripRects,
+        subStrips
+      });
+      cursorAcross = roundDim(cursorAcross + st.bandSizeMm + k);
+    }
+    return rects.length > 0 ? { rects, usedIds, firstStage, strict2Stage: { firstStage, strips } } : null;
+  };
+
+  let bestMulti = null;
+  const configs = [
+    { firstStage: 'horizontal', valueMode: 'area' },
+    { firstStage: 'vertical', valueMode: 'area' },
+    { firstStage: 'horizontal', valueMode: 'scarcity' },
+    { firstStage: 'vertical', valueMode: 'scarcity' }
+  ];
+
+  for (const cfg of configs) {
+    if (typeof deadlineMs === 'number' && isSolverTimeBudgetExpired(deadlineMs)) break;
+    const remGroups = new Map();
+    for (const [key, g] of groupMap.entries()) {
+      remGroups.set(key, { key, items: g.items.slice() });
+    }
+    const sheets = [];
+    let validRun = true;
+    for (let sheetIdx = 0; sheetIdx < sheetTypes.length; sheetIdx++) {
+      const remCount = Array.from(remGroups.values()).reduce((s, g) => s + g.items.length, 0);
+      if (remCount === 0) break;
+      const pattern = buildSingleSheetPattern(remGroups, cfg.firstStage, cfg.valueMode);
+      if (!pattern || !pattern.rects.length) break;
+
+      const sheet = createSheet(sw, sh);
+      sheet.rects = pattern.rects;
+      sheet.strict2Stage = pattern.strict2Stage;
+      sheet.strategy = 'exact-1d-pattern-dp';
+      sheet.solverFamily = 'strict2stage';
+      sheet.kerfMm = k;
+      sheet.trimMm = trim;
+      const src = sheetTypes[sheetIdx] || firstSheet;
+      if (src) {
+        if (src.id != null) sheet.sourceSheetId = src.id;
+        if (src.name) sheet.sourceSheetName = src.name;
+        if (src.type) sheet.sourceSheetType = src.type;
+      }
+      calculateWastes(sheet, k);
+      rebuildCutPlanFromLayout(sheet);
+      if (!sheet.cutPlan || !Array.isArray(sheet.cutPlan.steps) || (sheet.rects.length >= 2 && sheet.cutPlan.steps.filter(s => s && !s.isTrim && s.stage !== 0).length < sheet.rects.length - 1)) {
+        validRun = false;
+        break;
+      }
+      sheets.push(sheet);
+      for (const g of remGroups.values()) {
+        g.items = g.items.filter(it => !pattern.usedIds.has(it.id));
+      }
+    }
+    if (!validRun || sheets.length === 0) continue;
+    const skipped = Array.from(remGroups.values()).reduce((s, g) => s + g.items.length, 0);
+    const normalized = summarizeOptimizationResult({
+      sheets,
+      skipped,
+      searchKey: `exact-1d-pattern-dp|${cfg.firstStage}|${cfg.valueMode}`
+    }, sheetTypes.length);
+    normalized.searchKey = `exact-1d-pattern-dp|${cfg.firstStage}|${cfg.valueMode}`;
+    bestMulti = compareStrict2StageResults(bestMulti, normalized);
+  }
+
+  return bestMulti;
+}
+
 // NOWE: Główna funkcja optymalizacji dla wielu płyt o różnych wymiarach
 function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {}) {
   const optimizeStartedAt = getSolverNowMs();
@@ -13830,9 +14337,27 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
   const optimizationBudgetMs = explicitDeepMode ? 150000 : (profile.resolvedMode === 'fast' ? 20000 : 45000);
   const optimizationDeadlineMs = optimizeStartedAt + optimizationBudgetMs;
   let optimizationTimeBudgetReached = false;
+  let provenOptimalEarlyStop = false;
+
+  const effectiveTrimMm = roundDim(Math.max(0, Number(typeof sheetTrimMm !== 'undefined' ? sheetTrimMm : 0) || 0));
+  const lowerBounds = computeCuttingLowerBounds(sortedItems, sortedSheets, kerf, effectiveTrimMm);
 
   if (!silent && adaptiveLargeProblem) {
     console.log('Aktywny bezpiecznik wydajności: ograniczam warianty i ciężkie poprawki lokalne dla większego zlecenia.');
+  }
+
+  // Addytywny kandydat wieloarkuszowy: dokładny 1D Strip Knapsack DP (dla zleceń powtarzalnych)
+  try {
+    const exactPatternCandidate = runExactPatternMultiSheetPass(sortedItems, sortedSheets, kerf, effectiveTrimMm, optimizationDeadlineMs);
+    if (exactPatternCandidate) {
+      exactPatternCandidate.requestedOptimizationMode = profile.requestedMode;
+      exactPatternCandidate.resolvedOptimizationMode = profile.resolvedMode;
+      exactPatternCandidate.optimizationProfileName = profile.name;
+      evaluatedCandidates.push(exactPatternCandidate);
+      bestResult = compareStrict2StageResults(bestResult, exactPatternCandidate);
+    }
+  } catch (e) {
+    console.warn('[exact-1d-pattern-dp] błąd:', e && e.message ? e.message : e);
   }
 
   // Hybrydowy kandydat globalny: pełny wieloarkuszowy cutlistGuillotinePack (90 kombinacji sort×fit×split)
@@ -13903,12 +14428,18 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
 
       evaluatedCandidates.push(normalized);
       bestResult = compareStrict2StageResults(bestResult, normalized);
+      // Early stopping: dla celu 'sheets' przerwij nadmiarowe restarty, jeśli osiągnęliśmy
+      // udowodnione dolne oszacowanie L0 bez pominiętych formatek.
+      if (sheetsTarget && bestResult && bestResult.skipped === 0 && lowerBounds.lowerBoundSheets > 0 && (bestResult.usedSheetsCount || 0) <= lowerBounds.lowerBoundSheets && evaluatedCandidates.length >= 2) {
+        provenOptimalEarlyStop = true;
+        break;
+      }
       if (bestResult && isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
         optimizationTimeBudgetReached = true;
         break;
       }
     }
-    if (optimizationTimeBudgetReached) break;
+    if (optimizationTimeBudgetReached || provenOptimalEarlyStop) break;
   }
 
   if (!optimizationTimeBudgetReached && panelSawStrict2Stage && evaluatedCandidates.length > 0 && (allowStrictCompaction || enableStrictLocalSearch || enableStrictClusterRepack)) {
@@ -13970,6 +14501,15 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
     finalResult.optimizationTimeBudgetReached = true;
     finalResult.optimizationTimeBudgetMs = optimizationBudgetMs;
   }
+  finalResult.lowerBoundSheets = lowerBounds.lowerBoundSheets;
+  finalResult.optimalityGapSheets = (finalResult.skipped === 0 && lowerBounds.lowerBoundSheets > 0)
+    ? Math.max(0, (finalResult.usedSheetsCount || 0) - lowerBounds.lowerBoundSheets)
+    : null;
+  finalResult.isProvenOptimalSheetCount = !!(
+    finalResult.skipped === 0 &&
+    lowerBounds.lowerBoundSheets > 0 &&
+    (finalResult.usedSheetsCount || 0) === lowerBounds.lowerBoundSheets
+  );
   recordOptimizationTiming('optimizeForMultipleSheets', getSolverNowMs() - optimizeStartedAt);
   finalResult.optimizationTiming = snapshotOptimizationTimingAccumulator(rootTimingAccumulator);
 

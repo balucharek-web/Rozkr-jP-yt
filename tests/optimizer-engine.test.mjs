@@ -1,0 +1,324 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import vm from 'node:vm';
+
+const ENGINE_PATH = path.resolve(import.meta.dirname, '../public/js/optimizer-engine.js');
+const ENGINE_SOURCE = fs.readFileSync(ENGINE_PATH, 'utf8');
+
+function extractFunction(source, fnName) {
+  const marker = `function ${fnName}(`;
+  const start = source.indexOf(marker);
+  if (start === -1) throw new Error(`Nie znaleziono funkcji ${fnName} w optimizer-engine.js`);
+  let parenDepth = 0;
+  let sigEnd = -1;
+  for (let i = start + marker.length - 1; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '(') parenDepth += 1;
+    else if (ch === ')') {
+      parenDepth -= 1;
+      if (parenDepth === 0) { sigEnd = i; break; }
+    }
+  }
+  if (sigEnd === -1) throw new Error(`Nie znaleziono końca sygnatury funkcji ${fnName}`);
+  const braceStart = source.indexOf('{', sigEnd);
+  let depth = 0;
+  for (let i = braceStart; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return source.slice(start, i + 1);
+    }
+  }
+  throw new Error(`Nie znaleziono domknięcia funkcji ${fnName}`);
+}
+
+function loadEngineSandbox(overrides = {}) {
+  const sandbox = {
+    Math,
+    Number,
+    Array,
+    Object,
+    Set,
+    Map,
+    JSON,
+    DIM_ROUND_FACTOR: 100,
+    DIM_EPS: 0.001,
+    sheetTrimMm: 0,
+    el: () => null,
+    roundDim: (v) => Math.round((Number(v) || 0) * 100) / 100,
+    buildSheetTrimSteps: () => [],
+    createSheet: (sw, sh) => ({ sheetW: sw, sheetH: sh, rects: [], levels: [], wastes: [] }),
+    computeCarpenterPreferenceSnapshot: (r) => ({ ...r }),
+    getCutStepDisplayIndex: (c, idx) => (c && Number.isFinite(c.displayIndex) ? c.displayIndex : idx),
+    getSheetCutPlanDisplaySteps: (sheet) => sheet._steps || [],
+    getCutStepSegments: (step, sheet) => [
+      {
+        startMm: 0,
+        endMm: step.direction === 'horizontal' ? sheet.sheetW : sheet.sheetH,
+      },
+    ],
+    cutStepRangesOverlap: (a0, a1, b0, b1) => Math.min(a1, b1) - Math.max(a0, b0) > 0.5,
+    ...overrides,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(
+    [
+      extractFunction(ENGINE_SOURCE, 'escapeHtml'),
+      extractFunction(ENGINE_SOURCE, 'getCutStepHighlightRects'),
+      extractFunction(ENGINE_SOURCE, 'chooseBetterResult'),
+      extractFunction(ENGINE_SOURCE, 'guillotinePack'),
+      extractFunction(ENGINE_SOURCE, 'tryBuildSlicingCutPlanFromRects'),
+      extractFunction(ENGINE_SOURCE, 'compareCarpenterPreference'),
+      extractFunction(ENGINE_SOURCE, 'computeCuttingLowerBounds'),
+      extractFunction(ENGINE_SOURCE, 'solveExact1DStripKnapsack'),
+    ].join('\n\n'),
+    sandbox,
+  );
+  return sandbox;
+}
+
+test('escapeHtml neutralizuje znaki specjalne HTML i atrybutów', () => {
+  const { escapeHtml } = loadEngineSandbox();
+  assert.equal(
+    escapeHtml(`<img src=x onerror="alert('xss')">&`),
+    '&lt;img src=x onerror=&quot;alert(&#39;xss&#39;)&quot;&gt;&amp;',
+  );
+  assert.equal(escapeHtml(null), '');
+});
+
+test('getCutStepHighlightRects podświetla cały pas S1 bez przycinania przez późniejsze cięcia S3', () => {
+  const { getCutStepHighlightRects } = loadEngineSandbox({
+    getCutStepSegments: (step, sheet) => {
+      if (step.stage === 1) return [{ startMm: 0, endMm: sheet.sheetW }];
+      return [{ startMm: 2370, endMm: 2701 }];
+    },
+  });
+  const sheet = {
+    sheetW: 2800,
+    sheetH: 2070,
+    _steps: [
+      { stage: 1, direction: 'horizontal', position: 760, cutSide: 'near' },
+      { stage: 1, direction: 'horizontal', position: 1063, cutSide: 'near' },
+      { stage: 3, direction: 'horizontal', position: 556, cutSide: 'far' },
+    ],
+  };
+
+  const rects = getCutStepHighlightRects(sheet, 0);
+  assert.equal(rects.length, 1);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(rects[0])),
+    { x: 0, y: 0, w: 2800, h: 760 },
+  );
+});
+
+test('tryBuildSlicingCutPlanFromRects zachowuje duży odpad 2800x724 w całości i porządek pasów od góry', () => {
+  const { tryBuildSlicingCutPlanFromRects } = loadEngineSandbox();
+  const sheet = {
+    sheetW: 2800,
+    sheetH: 2070,
+    kerfMm: 3,
+    trimMm: 0,
+    rects: [
+      // Pas 1 (0..760)
+      { id: 'f1', x: 0, y: 0, w: 390, h: 760 },
+      { id: 'f2', x: 393, y: 0, w: 390, h: 760 },
+      { id: 'f3', x: 786, y: 0, w: 390, h: 760 },
+      { id: 'd1', x: 1179, y: 0, w: 320, h: 730 },
+      { id: 'd2', x: 1502, y: 0, w: 320, h: 730 },
+      { id: 'd3', x: 1825, y: 0, w: 320, h: 730 },
+      { id: 'd4', x: 2148, y: 0, w: 320, h: 730 },
+      { id: 'fr1', x: 2471, y: 0, w: 230, h: 120 },
+      { id: 'fr2', x: 2471, y: 123, w: 230, h: 120 },
+      { id: 'b1', x: 2471, y: 246, w: 220, h: 280 },
+      // Pas 2 (763..1063)
+      { id: 'w1', x: 0, y: 763, w: 1340, h: 300 },
+      { id: 'w2', x: 1343, y: 763, w: 1340, h: 300 },
+      // Pas 3 (1066..1346)
+      { id: 's1', x: 0, y: 1066, w: 220, h: 280 },
+      { id: 's2', x: 223, y: 1066, w: 220, h: 280 },
+      { id: 's3', x: 446, y: 1066, w: 220, h: 280 },
+      { id: 's4', x: 669, y: 1066, w: 220, h: 280 },
+      { id: 's5', x: 892, y: 1066, w: 220, h: 280 },
+      { id: 's6', x: 1115, y: 1066, w: 220, h: 280 },
+      { id: 's7', x: 1338, y: 1066, w: 220, h: 280 },
+      { id: 's8', x: 1561, y: 1066, w: 220, h: 280 },
+    ],
+  };
+
+  const plan = tryBuildSlicingCutPlanFromRects(sheet);
+  assert.ok(plan && Array.isArray(plan.steps) && plan.steps.length > 0, 'Plan cięcia powinien zostać wygenerowany');
+
+  const stage1 = plan.steps.filter((s) => s.stage === 1 && s.direction === 'horizontal');
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(stage1.map((s) => s.position))),
+    [760, 1063, 1346],
+    'Cięcia etapu 1 powinny iść kolejno od góry: 760 -> 1063 -> 1346',
+  );
+
+  // Żadne cięcie nie może przecinać dużego odpadu 2800x724 poniżej y=1346
+  const cuttingBottomWaste = plan.steps.some(
+    (s) => s.direction === 'vertical' && s.endMm > 1349,
+  );
+  assert.equal(cuttingBottomWaste, false, 'Duży odpad 2800x724 powinien pozostać w jednym kawałku');
+});
+
+test('tryBuildSlicingCutPlanFromRects nie rozcina szerszego odpadu 332x204 przed wąską ścinką 99x760', () => {
+  const { tryBuildSlicingCutPlanFromRects } = loadEngineSandbox();
+  const sheet = {
+    sheetW: 2800,
+    sheetH: 760,
+    kerfMm: 3,
+    trimMm: 0,
+    rects: [
+      { id: 'd4', x: 2148, y: 0, w: 320, h: 730 },
+      { id: 'fr1', x: 2471, y: 0, w: 230, h: 120 },
+      { id: 'fr2', x: 2471, y: 123, w: 230, h: 120 },
+      { id: 'b1', x: 2471, y: 246, w: 220, h: 280 },
+    ],
+  };
+
+  const plan = tryBuildSlicingCutPlanFromRects(sheet);
+  assert.ok(plan && Array.isArray(plan.steps));
+  // Sprawdź, że nie ma pionowego cięcia przechodzącego przez środek prostokąta odpadu 332x204 (x: 2471..2800, y: 529..760)
+  const splitsBottomRightRemnant = plan.steps.some(
+    (s) =>
+      s.direction === 'vertical' &&
+      s.position > 2471 &&
+      s.position < 2800 &&
+      Math.max(s.startMm ?? 0, 529) < Math.min(s.endMm ?? sheet.sheetH, 760) - 1,
+  );
+  assert.equal(splitsBottomRightRemnant, false, 'Szerszy odpad u dołu po prawej nie powinien być rozcięty');
+});
+
+test('chooseBetterResult zawsze przedkłada kompletny rozkrój (skipped=0) nad mniej płyt z pominiętymi', () => {
+  const { chooseBetterResult } = loadEngineSandbox();
+  const complete = { sheets: [{}, {}, {}], skipped: 0, label: 'complete' };
+  const incomplete = { sheets: [{}, {}], skipped: 1, label: 'incomplete' };
+  assert.equal(chooseBetterResult(complete, incomplete).label, 'complete');
+  assert.equal(chooseBetterResult(incomplete, complete).label, 'complete');
+  const twoSheets = { sheets: [{}, {}], skipped: 0, label: 'two' };
+  assert.equal(chooseBetterResult(complete, twoSheets).label, 'two');
+});
+
+test('compareCarpenterPreference ignoruje szum submilimetrowy poniżej tolerancji fizycznych', () => {
+  const { compareCarpenterPreference } = loadEngineSandbox();
+  const base = {
+    panelSawPenalty: 1.0,
+    nonStrictSheetCount: 0,
+    strictSheetCount: 2,
+    workshopNegative: 0,
+    workshopPositive: 1,
+    stripMixPenalty: 0.5,
+    stripPurityScore: 0.8,
+    orientationMixPenalty: 0.2,
+    setups: 4,
+    directionChanges: 2,
+    cutSteps: 10,
+    cutLengthMm: 5000,
+    concentrationScore: 0.7,
+    seriesScore: 0.6,
+    remnantScore: 0.5,
+    wasteArea: 200000,
+    scrapArea: 50000,
+  };
+  const noisy = {
+    ...base,
+    cutLengthMm: 5000.4, // < 1 mm
+    wasteArea: 200050,   // < 1 cm²
+    panelSawPenalty: 1.005, // < 0.01
+  };
+  assert.equal(compareCarpenterPreference(base, noisy), 0);
+
+  const materiallyBetter = { ...base, cutLengthMm: 4990 };
+  assert.equal(compareCarpenterPreference(base, materiallyBetter), 1);
+});
+
+test('computeCuttingLowerBounds wylicza ścisłe L0 z dokładnym uwzględnieniem kerf i trimu', () => {
+  const { computeCuttingLowerBounds } = loadEngineSandbox();
+  // Dwie formatki 1000x2000 z rzazem 3 mm mieszczą się idealnie na płycie 2003x2000 (bez rzazu na prawej krawędzi)
+  const exactFit = computeCuttingLowerBounds(
+    [{ w: 1000, h: 2000 }, { w: 1000, h: 2000 }],
+    [{ w: 2003, h: 2000 }],
+    3,
+    0,
+  );
+  assert.equal(exactFit.areaLowerBoundL0, 1);
+
+  // Na płycie o 1 mm za wąskiej (2002x2000) L0 musi dać 2 płyty
+  const tooTight = computeCuttingLowerBounds(
+    [{ w: 1000, h: 2000 }, { w: 1000, h: 2000 }],
+    [{ w: 2002, h: 2000 }],
+    3,
+    0,
+  );
+  assert.equal(tooTight.areaLowerBoundL0, 2);
+
+  // Trim 10 mm po każdej stronie zmniejsza użyteczny arkusz 2023x2020 do 2003x2000
+  const withTrim = computeCuttingLowerBounds(
+    [{ w: 1000, h: 2000 }, { w: 1000, h: 2000 }],
+    [{ w: 2023, h: 2020 }],
+    3,
+    10,
+  );
+  assert.equal(withTrim.areaLowerBoundL0, 1);
+});
+
+test('solveExact1DStripKnapsack znajduje optimum tam, gdzie zachłanny wybór zawodzi', () => {
+  const { solveExact1DStripKnapsack } = loadEngineSandbox();
+  // Pojemność 100 mm, kerf 0: zachłanny weźmie 60 (reszta 40), DP weźmie 50 + 50 = 100
+  const zeroKerf = solveExact1DStripKnapsack(
+    [
+      { id: 'big', sizeMm: 60, count: 1, value: 60 },
+      { id: 'half', sizeMm: 50, count: 2, value: 50 },
+    ],
+    100,
+    0,
+  );
+  assert.equal(zeroKerf.exact, true);
+  assert.equal(zeroKerf.usedMm, 100);
+  assert.equal(zeroKerf.leftoverMm, 0);
+
+  // Z rzazem 3 mm na płycie 2800 mm: 4 × 697 + 3 × 3 = 2797 mm <= 2800 mm
+  const withKerf = solveExact1DStripKnapsack(
+    [
+      { id: 'p', sizeMm: 697, count: 10, value: 697 },
+      { id: 'x', sizeMm: 1200, count: 2, value: 1200 },
+    ],
+    2800,
+    3,
+  );
+  assert.equal(withKerf.exact, true);
+  assert.ok(withKerf.usedMm <= 2800.001, 'Użyta długość nie może przekroczyć pojemności pasa');
+  assert.equal(withKerf.usedMm, 2797);
+});
+
+test('wariant compact-fill jest osiągalny dla małych zleceń', () => {
+  const match = ENGINE_SOURCE.match(/const baseStrictVariantLimit = itemCount > 48 \? (\d+) : \(itemCount > 24 \? (\d+) : (\d+)\);/);
+  assert.ok(match, 'Brak baseStrictVariantLimit w optimizer-engine.js');
+  assert.ok(Number(match[3]) >= 5, 'Dla małych zleceń limit musi pozwalać na 5. wariant compact-fill');
+});
+
+test('tryBuildSlicingCutPlanFromRects preferuje zwarty odpad 400x300 ponad długą listwę 2800x120', () => {
+  const { tryBuildSlicingCutPlanFromRects } = loadEngineSandbox();
+  // Formatka zostawia u dołu wąski pas 2800x120 i po prawej zwarty prostokąt 400x300
+  const sheet = {
+    sheetW: 2800,
+    sheetH: 423,
+    kerfMm: 3,
+    trimMm: 0,
+    rects: [
+      { id: 'a', x: 0, y: 0, w: 1200, h: 300 },
+      { id: 'b', x: 1203, y: 0, w: 1194, h: 300 },
+    ],
+  };
+  const plan = tryBuildSlicingCutPlanFromRects(sheet);
+  assert.ok(plan && Array.isArray(plan.steps) && plan.steps.length >= 2);
+  // Pierwsze cięcie musi być pionowe (x=2397) aby ocalić zwarty odpad 400x300 przed rozcięciem poziomym
+  const firstStep = plan.steps.find((s) => s.stage === 1);
+  assert.ok(firstStep, 'Brak kroku S1');
+  assert.equal(firstStep.direction, 'vertical', 'Zwarty odpad 400x300 powinien być odcięty przed paskiem 2800x120');
+});
+

@@ -1,6 +1,6 @@
 {
   "name": "Konfigurator Rozkroju Płyt",
-  "description": "Profesjonalny konfigurator rozkroju płyt meblowych (strict 2-stage) z importem CSV, wieloma materiałami, kompensacją okleiny, kalkulatorem kosztów i etykietami PDF.",
+  "description": "Profesjonalny konfigurator rozkroju płyt meblowych (strict 2-stage) z trybem offline, wieloma materiałami, kompensacją okleiny, synchronizacją projektów i etykietami PDF.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

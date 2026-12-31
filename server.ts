@@ -69,15 +69,21 @@ function persistStore(): Promise<void> {
 
 const rateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
 
+function pruneExpiredRateLimits(now: number): void {
+  if (rateLimitBuckets.size < 500) return;
+  for (const [key, entry] of rateLimitBuckets) {
+    if (now > entry.resetAt) rateLimitBuckets.delete(key);
+  }
+}
+
 function getClientIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
-  return req.socket.remoteAddress || 'unknown';
+  return req.ip || req.socket.remoteAddress || 'unknown';
 }
 
 function consumeRateLimit(scope: string, key: string, maxRequests: number, windowSeconds: number): boolean {
   const bucketKey = `${scope}:${key}`;
   const now = Date.now();
+  pruneExpiredRateLimits(now);
   const entry = rateLimitBuckets.get(bucketKey);
   if (!entry || now > entry.resetAt) {
     rateLimitBuckets.set(bucketKey, { count: 1, resetAt: now + windowSeconds * 1000 });
@@ -99,6 +105,9 @@ function getSmtpTransporter() {
     port,
     secure: port === 465,
     auth: { user, pass },
+    connectionTimeout: 8000,
+    greetingTimeout: 8000,
+    socketTimeout: 10000,
   });
 }
 
@@ -132,6 +141,8 @@ async function bootstrap() {
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
     next();
   });
 

@@ -19,13 +19,6 @@ export const EDGE_THICKNESS_OPTIONS: ReadonlyArray<{ value: number; label: strin
   { value: 2, label: '2,0 mm' },
 ];
 
-export const CSV_SAMPLE_TEXT =
-  'Długość;Szerokość;Ilość;Nazwa;Okleina;Usłojenie\n' +
-  '720;560;4;Bok szafki;L;pion\n' +
-  '564;560;2;Wieniec;P;poz\n' +
-  '716;396;2;Front;LPGB;pion\n' +
-  '520;380;4;Półka;P;poz';
-
 export function createDefaultCosts(): MaterialCosts {
   return {
     sheetPriceMode: 'sheet',
