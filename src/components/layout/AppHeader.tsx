@@ -39,12 +39,11 @@ export function AppHeader({
             <img
               className="header-logo-mark"
               src="./pwa-192x192.png"
-              alt="Rozkrój Płyt"
-              width={38}
-              height={38}
+              alt="Konfigurator Rozkroju Płyt"
+              width={50}
+              height={50}
               referrerPolicy="no-referrer"
             />
-            <span className="header-logo-wordmark">Rozkrój Płyt</span>
           </div>
           <div className="header-title-block">
             <h1>Konfigurator Rozkroju Płyt</h1>
