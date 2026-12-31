@@ -17722,26 +17722,97 @@ function getOrCreatePrintArea() {
   return printArea;
 }
 
-function buildPrintSheetFooterText(sheet, i, cutsTotal, edgeMmTotal) {
-  return `Płyta ${i + 1}/${sheets.length} | ${sheet.sheetW} x ${sheet.sheetH} mm | Wykorzystanie: ${calcUtil(sheet)}% | Odpady: ${sheet.wastes.length} szt | Cięć: ${cutsTotal} | Okleina: ${edgeMmTotal} mm (${(edgeMmTotal/1000).toFixed(2)} m)`;
+function getSheetEdgeMm(sheet) {
+  let mm = 0;
+  for (const r of (sheet && Array.isArray(sheet.rects) ? sheet.rects : [])) {
+    const e = r && r.edges ? r.edges : null;
+    if (!e) continue;
+    if (e.l) mm += Number(r.h) || 0;
+    if (e.r) mm += Number(r.h) || 0;
+    if (e.t) mm += Number(r.w) || 0;
+    if (e.b) mm += Number(r.w) || 0;
+  }
+  return Math.round(mm);
 }
 
-function createPrintSheetPage(sheet, i, parser, cutsTotal, edgeMmTotal) {
+function getSheetCutsCount(sheet) {
+  const steps = getSheetCutPlanSteps(sheet);
+  return Array.isArray(steps) ? steps.length : 0;
+}
+
+function buildPrintSheetFooterText(sheet, i, cutsCount, edgeMm) {
+  return `Płyta ${i + 1} z ${sheets.length} | ${sheet.sheetW} × ${sheet.sheetH} mm | Cięcia: ${cutsCount} | Okleina: ${edgeMm} mm (${(edgeMm / 1000).toFixed(2)} m) | Wykorzystanie: ${calcUtil(sheet)}%`;
+}
+
+function createPrintSheetPage(sheet, i) {
+  const parser = arguments[2] || new DOMParser();
+  const sheetCuts = getSheetCutsCount(sheet);
+  const sheetEdgeMm = getSheetEdgeMm(sheet);
+  const sheetUtil = calcUtil(sheet);
+
   const page = document.createElement('section');
   page.className = 'print-page';
 
   const header = document.createElement('div');
   header.className = 'print-header';
-  header.textContent = 'Konfigurator Rozkroju Płyt';
+  const headerTitle = document.createElement('span');
+  headerTitle.textContent = 'Konfigurator Rozkroju Płyt';
+  const headerSub = document.createElement('span');
+  headerSub.className = 'print-header-sub';
+  headerSub.textContent = `Płyta ${i + 1} z ${sheets.length}`;
+  header.appendChild(headerTitle);
+  header.appendChild(headerSub);
 
   const footer = document.createElement('div');
   footer.className = 'print-footer';
-  footer.textContent = buildPrintSheetFooterText(sheet, i, cutsTotal, edgeMmTotal);
+
+  const footerTitle = document.createElement('div');
+  footerTitle.className = 'print-footer-title';
+  const plateStrong = document.createElement('strong');
+  plateStrong.textContent = `Płyta ${i + 1} z ${sheets.length}`;
+  const plateDims = document.createElement('span');
+  plateDims.className = 'print-footer-dims';
+  plateDims.textContent = `${sheet.sheetW} × ${sheet.sheetH} mm`;
+  footerTitle.appendChild(plateStrong);
+  footerTitle.appendChild(plateDims);
+
+  const footerMetrics = document.createElement('div');
+  footerMetrics.className = 'print-footer-metrics';
+  const appendMetric = (label, value, extraClass = '') => {
+    const item = document.createElement('span');
+    item.className = `print-metric${extraClass ? ' ' + extraClass : ''}`;
+    const lbl = document.createElement('span');
+    lbl.className = 'print-metric-label';
+    lbl.textContent = label;
+    const val = document.createElement('span');
+    val.className = 'print-metric-value';
+    val.textContent = value;
+    item.appendChild(lbl);
+    item.appendChild(val);
+    footerMetrics.appendChild(item);
+  };
+  appendMetric('Ilość cięć:', String(sheetCuts));
+  appendMetric('Okleina:', `${sheetEdgeMm} mm (${(sheetEdgeMm / 1000).toFixed(2)} m)`);
+  appendMetric('Wykorzystanie:', `${sheetUtil}%`, 'print-metric-util');
+
+  footer.appendChild(footerTitle);
+  footer.appendChild(footerMetrics);
 
   const sheetWrap = document.createElement('div');
   sheetWrap.className = 'print-sheet';
 
-  const svg = drawSheetSVG(sheet, 1600, 1200, true, false, true);
+  // Dopasuj proporcje viewBox do rzeczywistych wymiarów płyty, aby maksymalnie wypełniła stronę A4 poziomo
+  const sw = Math.max(1, Number(sheet.sheetW) || 1);
+  const sh = Math.max(1, Number(sheet.sheetH) || 1);
+  const pad = 40;
+  const maxBoxW = 2000;
+  const maxBoxH = 1240;
+  const fitScale = Math.min((maxBoxW - pad * 2) / sw, (maxBoxH - pad * 2) / sh);
+  const viewW = Math.max(400, Math.round(sw * fitScale + pad * 2));
+  const viewH = Math.max(300, Math.round(sh * fitScale + pad * 2));
+
+  const svg = drawSheetSVG(sheet, viewW, viewH, true, false, true);
+  svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
   let svgData = new XMLSerializer().serializeToString(svg);
 
   // Uniknij kolizji ID patternów między wieloma SVG w jednym dokumencie
