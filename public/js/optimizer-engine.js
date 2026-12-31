@@ -669,6 +669,11 @@ function renderCutList(){
     const hasRemnant = typeof s.remnantSizeMm === 'number' && Number.isFinite(s.remnantSizeMm);
     const hasPanel = typeof s.panelW === 'number' && typeof s.panelH === 'number' && Number.isFinite(s.panelW) && Number.isFinite(s.panelH);
 
+    const sideLabel = s.cutSide === 'far'
+      ? (s.direction === 'vertical' ? 'od prawej' : 'od dołu')
+      : (s.cutSide === 'near' ? (s.direction === 'vertical' ? 'od lewej' : 'od góry') : '');
+    const isWasteCut = !!(s.isWasteCut);
+
     let mainText = `${dirSymbol} ${pos} mm`;
     let subText = '';
     if (isTrim) {
@@ -678,15 +683,18 @@ function renderCutList(){
         subText = `${fmtMm(s.panelW)}×${fmtMm(s.panelH)} → zost. ${fmtMm(s.remnantSizeMm)} mm`;
       }
     } else if (hasCutSize) {
-      mainText = `${dirSymbol} ${fmtMm(s.cutSizeMm)} mm`;
+      mainText = `${dirSymbol} ${isWasteCut ? 'Odpad ' : ''}${fmtMm(s.cutSizeMm)} mm`;
       const parts = [];
       if (hasPanel) parts.push(`${fmtMm(s.panelW)}×${fmtMm(s.panelH)}`);
       if (hasRemnant) parts.push(`zost. ${fmtMm(s.remnantSizeMm)} mm`);
-      subText = parts.join(' → ');
+      if (sideLabel && s.cutSide === 'far') parts.push(sideLabel);
+      subText = parts.join(' → ').replace(' → od dołu', ' · od dołu').replace(' → od prawej', ' · od prawej');
     }
 
     const titleParts = [`Cięcie ${dirLabel}`];
     if (isTrim && s.note) titleParts.push(`(${s.note})`);
+    else if (isWasteCut) titleParts.push('(odpad)');
+    if (sideLabel) titleParts.push(sideLabel);
     if (hasCutSize) titleParts.push(`na przykładnicy: ${fmtMm(s.cutSizeMm)} mm`);
     if (pos !== '') titleParts.push(`poz. od 0: ${pos} mm`);
     if (len !== '') titleParts.push(`długość: ${len} mm`);
@@ -894,7 +902,13 @@ function getCutStepHighlightRects(sheet, stepIndex) {
     if (step.direction === 'vertical') {
       let x0 = before;
       let x1 = pos;
-      if (x1 - x0 <= 0.5 && after - pos > 0.5) {
+      if (step.cutSide === 'far' && after - pos > 0.5) {
+        x0 = pos;
+        x1 = after;
+      } else if (step.cutSide === 'near' && pos - before > 0.5) {
+        x0 = before;
+        x1 = pos;
+      } else if (x1 - x0 <= 0.5 && after - pos > 0.5) {
         x0 = pos;
         x1 = after;
       }
@@ -903,7 +917,13 @@ function getCutStepHighlightRects(sheet, stepIndex) {
 
     let y0 = pos;
     let y1 = after;
-    if (y1 - y0 <= 0.5 && pos - before > 0.5) {
+    if (step.cutSide === 'near' && pos - before > 0.5) {
+      y0 = before;
+      y1 = pos;
+    } else if (step.cutSide === 'far' && after - pos > 0.5) {
+      y0 = pos;
+      y1 = after;
+    } else if (y1 - y0 <= 0.5 && pos - before > 0.5) {
       y0 = before;
       y1 = pos;
     }
@@ -943,7 +963,7 @@ function setHoveredCutStep(idx){
     document.querySelectorAll(`[id^="cutStepLine_${prev}_"]`).forEach(function(prevEl){
       if (!prevEl) return;
       const stg = prevEl.getAttribute('data-stage');
-      const baseColor = stg==='1'?'#3b82f6':stg==='2'?'#f59e0b':stg==='3'?'#10b981':'#ef4444';
+      const baseColor = stg==='0'?'#64748b':stg==='1'?'#3b82f6':stg==='2'?'#f59e0b':stg==='3'?'#10b981':'#8b5cf6';
       prevEl.setAttribute('stroke', isPrevManualSelected ? '#78be20' : baseColor);
       prevEl.setAttribute('stroke-width', isPrevManualSelected ? '3' : '2');
       prevEl.setAttribute('stroke-dasharray', isPrevManualSelected ? 'none' : '9 5');
@@ -4471,6 +4491,7 @@ function buildSheetTrimSteps(sw, sh, trim) {
       isTrim: true,
       note: 'Obrzyn góry',
       direction: 'horizontal',
+      cutSide: 'near',
       position: t,
       lengthMm: w,
       startMm: 0,
@@ -4485,6 +4506,7 @@ function buildSheetTrimSteps(sw, sh, trim) {
       isTrim: true,
       note: 'Obrzyn dołu',
       direction: 'horizontal',
+      cutSide: 'far',
       position: roundDim(h - t),
       lengthMm: w,
       startMm: 0,
@@ -4499,6 +4521,7 @@ function buildSheetTrimSteps(sw, sh, trim) {
       isTrim: true,
       note: 'Obrzyn lewej',
       direction: 'vertical',
+      cutSide: 'near',
       position: t,
       lengthMm: usableH,
       startMm: t,
@@ -4513,6 +4536,7 @@ function buildSheetTrimSteps(sw, sh, trim) {
       isTrim: true,
       note: 'Obrzyn prawej',
       direction: 'vertical',
+      cutSide: 'far',
       position: roundDim(w - t),
       lengthMm: usableH,
       startMm: t,
@@ -4639,58 +4663,119 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
 
     // Wykonaj WSZYSTKIE równoległe pełne cięcia w tym kierunku na jednym etapie (S1, potem S2, potem S3...),
     // zanim zejdziesz do cięć poprzecznych wewnątrz poszczególnych pasów.
-    let currStartU = chosenDir === 'vertical' ? x0U : y0U;
-    const panelEndU = chosenDir === 'vertical' ? x1U : y1U;
+    const cutStartU = chosenDir === 'vertical' ? x0U : y0U;
+    const cutEndU = chosenDir === 'vertical' ? x1U : y1U;
     const crossStartU = chosenDir === 'vertical' ? y0U : x0U;
     const crossEndU = chosenDir === 'vertical' ? y1U : x1U;
     const crossLenU = Math.max(0, crossEndU - crossStartU);
-    let currRs = rs.slice();
+
+    // Wybierz krótszą krawędź jako pierwszy pas (od lewej/góry albo od prawej/dołu)
+    const firstPosU = dirPositions[0];
+    const lastPosU = dirPositions[dirPositions.length - 1];
+    const sweepFromFar = (cutEndU - lastPosU) + EPSU < (firstPosU - cutStartU);
     let emittedInNode = 0;
 
-    for (const posU of dirPositions) {
-      if (posU <= currStartU + EPSU || posU >= panelEndU - EPSU) continue;
-      const nearRs = currRs.filter(r => (chosenDir === 'vertical' ? (r.xU + r.wU) : (r.yU + r.hU)) <= posU + EPSU);
-      const farRs = currRs.filter(r => (chosenDir === 'vertical' ? r.xU : r.yU) >= posU - EPSU);
-      if (nearRs.length === 0 || farRs.length === 0) continue;
+    if (sweepFromFar) {
+      let currEndU = cutEndU;
+      let currRs = rs.slice();
+      const revPositions = dirPositions.slice().reverse();
 
-      const minFarStartU = Math.min(...farRs.map(r => (chosenDir === 'vertical' ? r.xU : r.yU)));
-      const actualGapU = Math.max(0, minFarStartU - posU);
-      const kerfGapU = Math.min(kerfU, actualGapU);
-      const nextStartU = Math.min(panelEndU, posU + kerfGapU);
-      const currPanelSpanU = Math.max(0, panelEndU - currStartU);
+      for (const posU of revPositions) {
+        if (posU <= cutStartU + EPSU || posU >= currEndU - EPSU) continue;
+        const nearRs = currRs.filter(r => (chosenDir === 'vertical' ? (r.xU + r.wU) : (r.yU + r.hU)) <= posU + EPSU);
+        const farRs = currRs.filter(r => (chosenDir === 'vertical' ? r.xU : r.yU) >= posU - EPSU);
+        if (nearRs.length === 0 || farRs.length === 0) continue;
 
-      steps.push({
-        stage,
-        direction: chosenDir,
-        position: roundDim(fromU(posU)),
-        lengthMm: roundDim(fromU(crossLenU)),
-        startMm: roundDim(fromU(crossStartU)),
-        endMm: roundDim(fromU(crossEndU)),
-        panelW: roundDim(fromU(chosenDir === 'vertical' ? currPanelSpanU : crossLenU)),
-        panelH: roundDim(fromU(chosenDir === 'vertical' ? crossLenU : currPanelSpanU)),
-        cutSizeMm: roundDim(fromU(Math.max(0, posU - currStartU))),
-        remnantSizeMm: roundDim(fromU(Math.max(0, panelEndU - nextStartU)))
-      });
-      emittedInNode++;
+        const maxNearEndU = Math.max(...nearRs.map(r => (chosenDir === 'vertical' ? (r.xU + r.wU) : (r.yU + r.hU))));
+        const minFarStartU = Math.min(...farRs.map(r => (chosenDir === 'vertical' ? r.xU : r.yU)));
+        const nearPieceEndU = Math.max(cutStartU, maxNearEndU);
+        const farPieceStartU = Math.min(currEndU, minFarStartU);
+        const currPanelSpanU = Math.max(0, currEndU - cutStartU);
 
-      if (nearRs.length > 1) {
-        queue.push(chosenDir === 'vertical'
-          ? { x0U: currStartU, y0U: crossStartU, x1U: posU, y1U: crossEndU, rs: nearRs, stage: stage + 1 }
-          : { x0U: crossStartU, y0U: currStartU, x1U: crossEndU, y1U: posU, rs: nearRs, stage: stage + 1 }
-        );
+        steps.push({
+          stage,
+          direction: chosenDir,
+          cutSide: 'far',
+          position: roundDim(fromU(posU)),
+          lengthMm: roundDim(fromU(crossLenU)),
+          startMm: roundDim(fromU(crossStartU)),
+          endMm: roundDim(fromU(crossEndU)),
+          panelW: roundDim(fromU(chosenDir === 'vertical' ? currPanelSpanU : crossLenU)),
+          panelH: roundDim(fromU(chosenDir === 'vertical' ? crossLenU : currPanelSpanU)),
+          cutSizeMm: roundDim(fromU(Math.max(0, currEndU - farPieceStartU))),
+          remnantSizeMm: roundDim(fromU(Math.max(0, nearPieceEndU - cutStartU)))
+        });
+        emittedInNode++;
+
+        if (farRs.length > 1) {
+          queue.push(chosenDir === 'vertical'
+            ? { x0U: farPieceStartU, y0U: crossStartU, x1U: currEndU, y1U: crossEndU, rs: farRs, stage: stage + 1 }
+            : { x0U: crossStartU, y0U: farPieceStartU, x1U: crossEndU, y1U: currEndU, rs: farRs, stage: stage + 1 }
+          );
+        }
+
+        currEndU = nearPieceEndU;
+        currRs = nearRs;
       }
 
-      currStartU = nextStartU;
-      currRs = farRs;
-    }
+      if (emittedInNode === 0) return null;
 
-    if (emittedInNode === 0) return null;
+      if (currRs.length > 1) {
+        queue.push(chosenDir === 'vertical'
+          ? { x0U: cutStartU, y0U: crossStartU, x1U: currEndU, y1U: crossEndU, rs: currRs, stage: stage + 1 }
+          : { x0U: crossStartU, y0U: cutStartU, x1U: crossEndU, y1U: currEndU, rs: currRs, stage: stage + 1 }
+        );
+      }
+    } else {
+      let currStartU = cutStartU;
+      let currRs = rs.slice();
 
-    if (currRs.length > 1) {
-      queue.push(chosenDir === 'vertical'
-        ? { x0U: currStartU, y0U: crossStartU, x1U: panelEndU, y1U: crossEndU, rs: currRs, stage: stage + 1 }
-        : { x0U: crossStartU, y0U: currStartU, x1U: crossEndU, y1U: panelEndU, rs: currRs, stage: stage + 1 }
-      );
+      for (const posU of dirPositions) {
+        if (posU <= currStartU + EPSU || posU >= cutEndU - EPSU) continue;
+        const nearRs = currRs.filter(r => (chosenDir === 'vertical' ? (r.xU + r.wU) : (r.yU + r.hU)) <= posU + EPSU);
+        const farRs = currRs.filter(r => (chosenDir === 'vertical' ? r.xU : r.yU) >= posU - EPSU);
+        if (nearRs.length === 0 || farRs.length === 0) continue;
+
+        const minFarStartU = Math.min(...farRs.map(r => (chosenDir === 'vertical' ? r.xU : r.yU)));
+        const actualGapU = Math.max(0, minFarStartU - posU);
+        const kerfGapU = Math.min(kerfU, actualGapU);
+        const nextStartU = Math.min(cutEndU, posU + kerfGapU);
+        const currPanelSpanU = Math.max(0, cutEndU - currStartU);
+
+        steps.push({
+          stage,
+          direction: chosenDir,
+          cutSide: 'near',
+          position: roundDim(fromU(posU)),
+          lengthMm: roundDim(fromU(crossLenU)),
+          startMm: roundDim(fromU(crossStartU)),
+          endMm: roundDim(fromU(crossEndU)),
+          panelW: roundDim(fromU(chosenDir === 'vertical' ? currPanelSpanU : crossLenU)),
+          panelH: roundDim(fromU(chosenDir === 'vertical' ? crossLenU : currPanelSpanU)),
+          cutSizeMm: roundDim(fromU(Math.max(0, posU - currStartU))),
+          remnantSizeMm: roundDim(fromU(Math.max(0, cutEndU - nextStartU)))
+        });
+        emittedInNode++;
+
+        if (nearRs.length > 1) {
+          queue.push(chosenDir === 'vertical'
+            ? { x0U: currStartU, y0U: crossStartU, x1U: posU, y1U: crossEndU, rs: nearRs, stage: stage + 1 }
+            : { x0U: crossStartU, y0U: currStartU, x1U: crossEndU, y1U: posU, rs: nearRs, stage: stage + 1 }
+          );
+        }
+
+        currStartU = nextStartU;
+        currRs = farRs;
+      }
+
+      if (emittedInNode === 0) return null;
+
+      if (currRs.length > 1) {
+        queue.push(chosenDir === 'vertical'
+          ? { x0U: currStartU, y0U: crossStartU, x1U: cutEndU, y1U: crossEndU, rs: currRs, stage: stage + 1 }
+          : { x0U: crossStartU, y0U: currStartU, x1U: cutEndU, y1U: crossEndU, rs: currRs, stage: stage + 1 }
+        );
+      }
     }
   }
 
@@ -6302,90 +6387,149 @@ function buildStrict2StageCutPlanSteps(strips, firstStage, context = {}) {
     return kerfU;
   };
 
+  // Pomocnik stolarski: dla każdego ciągu równoległych cięć wybiera krótszą krawędź jako pierwszy pas
+  // (np. zamiast pchać 1866 mm za przykładnicę żeby odciąć odpad 204 mm, najpierw odcina odpad od dołu/prawej).
+  const emitAxisStageSteps = (targetSteps, stage, direction, items, panelStartU, panelEndU, crossStartU, crossEndU, absOffsetU) => {
+    if (!Array.isArray(items) || items.length === 0) return;
+    const panelSpanU = Math.max(0, panelEndU - panelStartU);
+    const crossLenU = Math.max(0, crossEndU - crossStartU);
+    if (panelSpanU <= EPSU || crossLenU <= EPSU) return;
+
+    const first = items[0];
+    const last = items[items.length - 1];
+    const hasLeadingWaste = first.startU > panelStartU + EPSU;
+    const leadingWasteU = hasLeadingWaste ? (first.startU - panelStartU) : 0;
+    const hasTrailingWaste = last.endU < panelEndU - EPSU;
+    const trailingWasteU = hasTrailingWaste ? (panelEndU - last.endU) : 0;
+
+    // Porównaj wymiar przy krawędzi początkowej (0) z wymiarem przy krawędzi przeciwnej (koniec)
+    const nearCutU = hasLeadingWaste
+      ? Math.max(0, leadingWasteU)
+      : Math.max(0, first.endU - panelStartU);
+    const farCutU = hasTrailingWaste
+      ? Math.max(0, trailingWasteU)
+      : Math.max(0, panelEndU - last.startU);
+    const sweepFromFar = (items.length > 1 || hasTrailingWaste || hasLeadingWaste) && (farCutU + EPSU < nearCutU);
+
+    const pushStep = (cutPosLocalU, currSpanU, cutSizeU, remnantSizeU, cutSide, isWasteCut) => {
+      const panelW = roundDim(fromU(direction === 'vertical' ? currSpanU : crossLenU));
+      const panelH = roundDim(fromU(direction === 'vertical' ? crossLenU : currSpanU));
+      targetSteps.push({
+        stage,
+        direction,
+        cutSide,
+        isWasteCut: !!isWasteCut,
+        position: roundDim(fromU(absOffsetU + cutPosLocalU)),
+        lengthMm: roundDim(fromU(crossLenU)),
+        startMm: roundDim(fromU(crossStartU)),
+        endMm: roundDim(fromU(crossEndU)),
+        panelW,
+        panelH,
+        cutSizeMm: roundDim(fromU(Math.max(0, cutSizeU))),
+        remnantSizeMm: roundDim(fromU(Math.max(0, remnantSizeU)))
+      });
+    };
+
+    if (sweepFromFar) {
+      let currEndU = panelEndU;
+      // 1. Jeśli na końcu jest pas odpadu — odetnij go najpierw z przeciwnej krawędzi
+      if (hasTrailingWaste) {
+        const kerfGapU = Math.min(kerfU, trailingWasteU);
+        const wasteOffcutU = Math.max(0, currEndU - (last.endU + kerfGapU));
+        const remU = Math.max(0, last.endU - panelStartU);
+        pushStep(last.endU, currEndU - panelStartU, wasteOffcutU, remU, 'far', true);
+        currEndU = last.endU;
+      }
+      // 2. Następnie tnij kolejne pasy od końca w kierunku krawędzi początkowej
+      for (let i = items.length - 1; i >= 1; i--) {
+        const prev = items[i - 1];
+        const curr = items[i];
+        const kerfGapU = Math.min(kerfU, Math.max(0, curr.startU - prev.endU));
+        const cutSizeU = Math.max(0, currEndU - (prev.endU + kerfGapU));
+        const remU = Math.max(0, prev.endU - panelStartU);
+        pushStep(prev.endU, currEndU - panelStartU, cutSizeU, remU, 'far', false);
+        currEndU = prev.endU;
+      }
+      // 3. Jeśli na początku został pas odpadu — odetnij go na końcu
+      if (hasLeadingWaste) {
+        const kerfGapU = Math.min(kerfU, leadingWasteU);
+        const cutPosLocalU = Math.max(panelStartU, first.startU - kerfGapU);
+        const cutSizeU = Math.max(0, currEndU - first.startU);
+        const remU = Math.max(0, cutPosLocalU - panelStartU);
+        pushStep(cutPosLocalU, currEndU - panelStartU, cutSizeU, remU, 'far', false);
+      }
+    } else {
+      let currStartU = panelStartU;
+      // 1. Jeśli na początku (góra/lewa) jest pas odpadu — odetnij go od razu na pierwszym cięciu
+      if (hasLeadingWaste) {
+        const kerfGapU = Math.min(kerfU, leadingWasteU);
+        const cutPosLocalU = Math.max(panelStartU, first.startU - kerfGapU);
+        const wasteOffcutU = Math.max(0, cutPosLocalU - currStartU);
+        const remU = Math.max(0, panelEndU - first.startU);
+        pushStep(cutPosLocalU, panelEndU - currStartU, wasteOffcutU, remU, 'near', true);
+        currStartU = first.startU;
+      }
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const nextItem = items[i + 1];
+        const cutEndU = item.endU;
+        if (cutEndU >= panelEndU - EPSU) break;
+        const kerfGapU = computeKerfGapU(cutEndU, nextItem ? nextItem.startU : undefined);
+        const cutSizeU = Math.max(0, cutEndU - currStartU);
+        const remU = Math.max(0, panelEndU - (cutEndU + kerfGapU));
+        pushStep(cutEndU, panelEndU - currStartU, cutSizeU, remU, 'near', false);
+        currStartU = Math.min(panelEndU, cutEndU + kerfGapU);
+      }
+    }
+  };
+
   if (firstStage === 'horizontal') {
-    const s1StartMm = hasTrim ? originXMm : 0;
-    const s1EndMm = hasTrim ? roundDim(originXMm + usableSwMm) : sw;
-    const s1LenMm = hasTrim ? usableSwMm : sw;
+    const stripItems = orderedStrips.map(strip => {
+      const sStartU = (typeof (strip && strip.startU) === 'number') ? strip.startU : toU(strip && strip.start);
+      const sSizeU = (typeof (strip && strip.sizeU) === 'number') ? strip.sizeU : toU(strip && strip.size);
+      return { startU: sStartU, endU: sStartU + sSizeU, raw: strip };
+    });
+    emitAxisStageSteps(
+      s1Steps, 1, 'horizontal', stripItems,
+      0, usableShU,
+      originXU, originXU + usableSwU,
+      originYU
+    );
 
-    for (let si = 0; si < orderedStrips.length; si++) {
-      const strip = orderedStrips[si];
-      const nextStrip = orderedStrips[si + 1];
-      const stripStartU = (typeof (strip && strip.startU) === 'number') ? strip.startU : toU(strip && strip.start);
-      const stripSizeU = (typeof (strip && strip.sizeU) === 'number') ? strip.sizeU : toU(strip && strip.size);
-      const stripEndU = stripStartU + stripSizeU;
-      const remainingStripPanelHU = Math.max(0, usableShU - stripStartU);
-      const nextStripStartU = nextStrip ? ((typeof nextStrip.startU === 'number') ? nextStrip.startU : toU(nextStrip.start)) : undefined;
-
-      if (stripEndU < usableShU - EPSU) {
-        const kerfGapU = computeKerfGapU(stripEndU, nextStripStartU);
-        const remHU = Math.max(0, usableShU - (stripEndU + kerfGapU));
-        s1Steps.push({
-          stage: 1,
-          direction: 'horizontal',
-          position: roundDim(fromU(originYU + stripEndU)),
-          lengthMm: s1LenMm,
-          startMm: s1StartMm,
-          endMm: s1EndMm,
-          panelW: usableSwMm,
-          panelH: roundDim(fromU(remainingStripPanelHU)),
-          cutSizeMm: roundDim(fromU(stripSizeU)),
-          remnantSizeMm: roundDim(fromU(remHU))
-        });
-      }
-
+    for (const stripItem of stripItems) {
+      const strip = stripItem.raw;
+      const stripStartU = stripItem.startU;
+      const stripSizeU = Math.max(0, stripItem.endU - stripStartU);
       const subs = getOrderedSubs(strip);
-      for (let bi = 0; bi < subs.length; bi++) {
-        const sub = subs[bi];
-        const nextSub = subs[bi + 1];
+      const subItems = subs.map(sub => {
         const subStartU = (typeof (sub && sub.startU) === 'number') ? sub.startU : toU(sub && sub.start);
         const subSizeU = (typeof (sub && sub.sizeU) === 'number') ? sub.sizeU : toU(sub && sub.size);
-        const cutXU = subStartU + subSizeU;
-        const nextSubStartU = nextSub ? ((typeof nextSub.startU === 'number') ? nextSub.startU : toU(nextSub.start)) : undefined;
-        if (cutXU < usableSwU - EPSU) {
-          const kerfGapU = computeKerfGapU(cutXU, nextSubStartU);
-          const remWU = Math.max(0, usableSwU - (cutXU + kerfGapU));
-          s2Steps.push({
-            stage: 2,
-            direction: 'vertical',
-            position: roundDim(fromU(originXU + cutXU)),
-            lengthMm: roundDim(fromU(stripSizeU)),
-            startMm: roundDim(fromU(originYU + stripStartU)),
-            endMm: roundDim(fromU(originYU + stripStartU + stripSizeU)),
-            panelW: roundDim(fromU(Math.max(0, usableSwU - subStartU))),
-            panelH: roundDim(fromU(stripSizeU)),
-            cutSizeMm: roundDim(fromU(subSizeU)),
-            remnantSizeMm: roundDim(fromU(remWU))
-          });
-        }
-      }
+        return { startU: subStartU, endU: subStartU + subSizeU, raw: sub };
+      });
+      emitAxisStageSteps(
+        s2Steps, 2, 'vertical', subItems,
+        0, usableSwU,
+        originYU + stripStartU, originYU + stripStartU + stripSizeU,
+        originXU
+      );
 
-      for (const sub of subs) {
-        const subStartU = (typeof (sub && sub.startU) === 'number') ? sub.startU : toU(sub && sub.start);
-        const subSizeU = (typeof (sub && sub.sizeU) === 'number') ? sub.sizeU : toU(sub && sub.size);
+      for (const subItem of subItems) {
+        const sub = subItem.raw;
+        const subStartU = subItem.startU;
+        const subSizeU = Math.max(0, subItem.endU - subStartU);
         const stripBottomU = originYU + stripStartU + stripSizeU;
         const rectsByY = (Array.isArray(sub && sub.rects) ? sub.rects : []).slice().sort((a, b) => (a.y - b.y) || (a.x - b.x));
-        for (let ri = 0; ri < rectsByY.length; ri++) {
-          const r = rectsByY[ri];
-          const nextR = rectsByY[ri + 1];
+        const rectItems = rectsByY.map(r => {
           const rYU = toU(r.y);
-          const rHU = toU(r.h);
-          const cutYU = rYU + rHU;
-          if (cutYU < stripBottomU - EPSU) {
-            const kerfGapU = computeKerfGapU(cutYU, nextR ? toU(nextR.y) : undefined);
-            const remHU = Math.max(0, stripBottomU - (cutYU + kerfGapU));
-            s3Steps.push({
-              stage: 3,
-              direction: 'horizontal',
-              position: roundDim(fromU(cutYU)),
-              lengthMm: roundDim(fromU(subSizeU)),
-              startMm: roundDim(fromU(originXU + subStartU)),
-              endMm: roundDim(fromU(originXU + subStartU + subSizeU)),
-              panelW: roundDim(fromU(subSizeU)),
-              panelH: roundDim(fromU(Math.max(0, stripBottomU - rYU))),
-              cutSizeMm: roundDim(fromU(rHU)),
-              remnantSizeMm: roundDim(fromU(remHU))
-            });
-          }
+          return { startU: rYU, endU: rYU + toU(r.h) };
+        });
+        if (rectItems.length > 0) {
+          emitAxisStageSteps(
+            s3Steps, 3, 'horizontal', rectItems,
+            originYU + stripStartU, stripBottomU,
+            originXU + subStartU, originXU + subStartU + subSizeU,
+            0
+          );
         }
       }
     }
@@ -6394,89 +6538,52 @@ function buildStrict2StageCutPlanSteps(strips, firstStage, context = {}) {
 
   if (firstStage !== 'vertical') return trimSteps;
 
-  const s1StartMm = hasTrim ? originYMm : 0;
-  const s1EndMm = hasTrim ? roundDim(originYMm + usableShMm) : sh;
-  const s1LenMm = hasTrim ? usableShMm : sh;
+  const stripItems = orderedStrips.map(strip => {
+    const sStartU = (typeof (strip && strip.startU) === 'number') ? strip.startU : toU(strip && strip.start);
+    const sSizeU = (typeof (strip && strip.sizeU) === 'number') ? strip.sizeU : toU(strip && strip.size);
+    return { startU: sStartU, endU: sStartU + sSizeU, raw: strip };
+  });
+  emitAxisStageSteps(
+    s1Steps, 1, 'vertical', stripItems,
+    0, usableSwU,
+    originYU, originYU + usableShU,
+    originXU
+  );
 
-  for (let si = 0; si < orderedStrips.length; si++) {
-    const strip = orderedStrips[si];
-    const nextStrip = orderedStrips[si + 1];
-    const stripStartU = (typeof (strip && strip.startU) === 'number') ? strip.startU : toU(strip && strip.start);
-    const stripSizeU = (typeof (strip && strip.sizeU) === 'number') ? strip.sizeU : toU(strip && strip.size);
-    const stripEndU = stripStartU + stripSizeU;
-    const remainingStripPanelWU = Math.max(0, usableSwU - stripStartU);
-    const nextStripStartU = nextStrip ? ((typeof nextStrip.startU === 'number') ? nextStrip.startU : toU(nextStrip.start)) : undefined;
-
-    if (stripEndU < usableSwU - EPSU) {
-      const kerfGapU = computeKerfGapU(stripEndU, nextStripStartU);
-      const remWU = Math.max(0, usableSwU - (stripEndU + kerfGapU));
-      s1Steps.push({
-        stage: 1,
-        direction: 'vertical',
-        position: roundDim(fromU(originXU + stripEndU)),
-        lengthMm: s1LenMm,
-        startMm: s1StartMm,
-        endMm: s1EndMm,
-        panelW: roundDim(fromU(remainingStripPanelWU)),
-        panelH: usableShMm,
-        cutSizeMm: roundDim(fromU(stripSizeU)),
-        remnantSizeMm: roundDim(fromU(remWU))
-      });
-    }
-
+  for (const stripItem of stripItems) {
+    const strip = stripItem.raw;
+    const stripStartU = stripItem.startU;
+    const stripSizeU = Math.max(0, stripItem.endU - stripStartU);
     const subs = getOrderedSubs(strip);
-    for (let bi = 0; bi < subs.length; bi++) {
-      const sub = subs[bi];
-      const nextSub = subs[bi + 1];
+    const subItems = subs.map(sub => {
       const subStartU = (typeof (sub && sub.startU) === 'number') ? sub.startU : toU(sub && sub.start);
       const subSizeU = (typeof (sub && sub.sizeU) === 'number') ? sub.sizeU : toU(sub && sub.size);
-      const cutYU = subStartU + subSizeU;
-      const nextSubStartU = nextSub ? ((typeof nextSub.startU === 'number') ? nextSub.startU : toU(nextSub.start)) : undefined;
-      if (cutYU < usableShU - EPSU) {
-        const kerfGapU = computeKerfGapU(cutYU, nextSubStartU);
-        const remHU = Math.max(0, usableShU - (cutYU + kerfGapU));
-        s2Steps.push({
-          stage: 2,
-          direction: 'horizontal',
-          position: roundDim(fromU(originYU + cutYU)),
-          lengthMm: roundDim(fromU(stripSizeU)),
-          startMm: roundDim(fromU(originXU + stripStartU)),
-          endMm: roundDim(fromU(originXU + stripStartU + stripSizeU)),
-          panelW: roundDim(fromU(stripSizeU)),
-          panelH: roundDim(fromU(Math.max(0, usableShU - subStartU))),
-          cutSizeMm: roundDim(fromU(subSizeU)),
-          remnantSizeMm: roundDim(fromU(remHU))
-        });
-      }
-    }
+      return { startU: subStartU, endU: subStartU + subSizeU, raw: sub };
+    });
+    emitAxisStageSteps(
+      s2Steps, 2, 'horizontal', subItems,
+      0, usableShU,
+      originXU + stripStartU, originXU + stripStartU + stripSizeU,
+      originYU
+    );
 
-    for (const sub of subs) {
-      const subStartU = (typeof (sub && sub.startU) === 'number') ? sub.startU : toU(sub && sub.start);
-      const subSizeU = (typeof (sub && sub.sizeU) === 'number') ? sub.sizeU : toU(sub && sub.size);
+    for (const subItem of subItems) {
+      const sub = subItem.raw;
+      const subStartU = subItem.startU;
+      const subSizeU = Math.max(0, subItem.endU - subStartU);
       const stripRightU = Math.min(swU, originXU + stripStartU + stripSizeU);
       const rectsByX = (Array.isArray(sub && sub.rects) ? sub.rects : []).slice().sort((a, b) => (a.x - b.x) || (a.y - b.y));
-      for (let ri = 0; ri < rectsByX.length; ri++) {
-        const r = rectsByX[ri];
-        const nextR = rectsByX[ri + 1];
+      const rectItems = rectsByX.map(r => {
         const rXU = toU(r.x);
-        const rWU = toU(r.w);
-        const cutXU = rXU + rWU;
-        if (cutXU < stripRightU - EPSU && cutXU < swU - EPSU) {
-          const kerfGapU = computeKerfGapU(cutXU, nextR ? toU(nextR.x) : undefined);
-          const remWU = Math.max(0, stripRightU - (cutXU + kerfGapU));
-          s3Steps.push({
-            stage: 3,
-            direction: 'vertical',
-            position: roundDim(fromU(cutXU)),
-            lengthMm: roundDim(fromU(subSizeU)),
-            startMm: roundDim(fromU(originYU + subStartU)),
-            endMm: roundDim(fromU(originYU + subStartU + subSizeU)),
-            panelW: roundDim(fromU(Math.max(0, stripRightU - rXU))),
-            panelH: roundDim(fromU(subSizeU)),
-            cutSizeMm: roundDim(fromU(rWU)),
-            remnantSizeMm: roundDim(fromU(remWU))
-          });
-        }
+        return { startU: rXU, endU: rXU + toU(r.w) };
+      });
+      if (rectItems.length > 0) {
+        emitAxisStageSteps(
+          s3Steps, 3, 'vertical', rectItems,
+          originXU + stripStartU, stripRightU,
+          originYU + subStartU, originYU + subStartU + subSizeU,
+          0
+        );
       }
     }
   }
@@ -8817,6 +8924,107 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
       }
     }
 
+    // Fizycznie obróć/przerzuć układ na rysunku tak, aby węższy pas/odpad był zawsze przy krawędzi bazowej
+    // (u góry dla cięć poziomych, z lewej dla pionowych) — 1:1 tak jak płyta leży na pile panelowej.
+    {
+      const getSStartU = (o) => (typeof (o && o.startU) === 'number') ? o.startU : toU(o && o.start);
+      const getSSizeU = (o) => (typeof (o && o.sizeU) === 'number') ? o.sizeU : toU(o && o.size);
+      const primaryLimitU = firstStage === 'horizontal' ? usableShU : usableSwU;
+      const crossLimitU = firstStage === 'horizontal' ? usableSwU : usableShU;
+      const primaryOriginU = firstStage === 'horizontal' ? originYU : originXU;
+      const crossOriginU = firstStage === 'horizontal' ? originXU : originYU;
+
+      const sortedStrips = strips.slice().sort((a, b) => getSStartU(a) - getSStartU(b));
+      if (sortedStrips.length > 0) {
+        const firstStripStartU = getSStartU(sortedStrips[0]);
+        const firstStripEndU = firstStripStartU + getSSizeU(sortedStrips[0]);
+        const lastStripStartU = getSStartU(sortedStrips[sortedStrips.length - 1]);
+        const lastStripEndU = lastStripStartU + getSSizeU(sortedStrips[sortedStrips.length - 1]);
+        const nearPrimaryU = firstStripStartU > EPSU ? firstStripStartU : firstStripEndU;
+        const farPrimaryU = (lastStripEndU < primaryLimitU - EPSU)
+          ? (primaryLimitU - lastStripEndU)
+          : (primaryLimitU - lastStripStartU);
+        const flipPrimary = farPrimaryU + EPSU < nearPrimaryU;
+
+        const flippedPrimaryRects = new Set();
+        const flipRectPrimary = (r) => {
+          if (!r || flippedPrimaryRects.has(r)) return;
+          flippedPrimaryRects.add(r);
+          if (firstStage === 'horizontal') {
+            r.y = roundDim(fromU(2 * primaryOriginU + primaryLimitU - toU(r.y) - toU(r.h)));
+            if (r.edges && typeof r.edges === 'object') {
+              const tmp = r.edges.t; r.edges.t = r.edges.b; r.edges.b = tmp;
+            }
+          } else {
+            r.x = roundDim(fromU(2 * primaryOriginU + primaryLimitU - toU(r.x) - toU(r.w)));
+            if (r.edges && typeof r.edges === 'object') {
+              const tmp = r.edges.l; r.edges.l = r.edges.r; r.edges.r = tmp;
+            }
+          }
+        };
+
+        if (flipPrimary) {
+          for (const strip of sortedStrips) {
+            const sStartU = getSStartU(strip);
+            const sSizeU = getSSizeU(strip);
+            const newStartU = Math.max(0, primaryLimitU - (sStartU + sSizeU));
+            strip.startU = newStartU;
+            strip.start = fromU(newStartU);
+            for (const r of (strip.rects || [])) flipRectPrimary(r);
+            for (const sub of (strip.subStrips || [])) {
+              for (const r of (sub.rects || [])) flipRectPrimary(r);
+            }
+          }
+          for (const r of (sheet.rects || [])) flipRectPrimary(r);
+          strips.sort((a, b) => getSStartU(a) - getSStartU(b));
+        }
+
+        // Dla każdego pasa sprawdź także krawędź poprzeczną (S2) — przenieś węższy pas/odpad na lewą/górną stronę
+        for (const strip of strips) {
+          const subs = Array.isArray(strip && strip.subStrips) ? strip.subStrips : [];
+          if (subs.length === 0) continue;
+          subs.sort((a, b) => getSStartU(a) - getSStartU(b));
+          const fStartU = getSStartU(subs[0]);
+          const fEndU = fStartU + getSSizeU(subs[0]);
+          const lStartU = getSStartU(subs[subs.length - 1]);
+          const lEndU = lStartU + getSSizeU(subs[subs.length - 1]);
+          const nearCrossU = fStartU > EPSU ? fStartU : fEndU;
+          const farCrossU = (lEndU < crossLimitU - EPSU)
+            ? (crossLimitU - lEndU)
+            : (crossLimitU - lStartU);
+          if (farCrossU + EPSU >= nearCrossU) continue;
+
+          const flippedCrossRects = new Set();
+          const flipRectCross = (r) => {
+            if (!r || flippedCrossRects.has(r)) return;
+            flippedCrossRects.add(r);
+            if (firstStage === 'horizontal') {
+              r.x = roundDim(fromU(2 * crossOriginU + crossLimitU - toU(r.x) - toU(r.w)));
+              if (r.edges && typeof r.edges === 'object') {
+                const tmp = r.edges.l; r.edges.l = r.edges.r; r.edges.r = tmp;
+              }
+            } else {
+              r.y = roundDim(fromU(2 * crossOriginU + crossLimitU - toU(r.y) - toU(r.h)));
+              if (r.edges && typeof r.edges === 'object') {
+                const tmp = r.edges.t; r.edges.t = r.edges.b; r.edges.b = tmp;
+              }
+            }
+          };
+
+          for (const sub of subs) {
+            const subStartU = getSStartU(sub);
+            const subSizeU = getSSizeU(sub);
+            const newSubStartU = Math.max(0, crossLimitU - (subStartU + subSizeU));
+            sub.startU = newSubStartU;
+            sub.start = fromU(newSubStartU);
+            for (const r of (sub.rects || [])) flipRectCross(r);
+          }
+          for (const r of (strip.rects || [])) flipRectCross(r);
+          subs.sort((a, b) => getSStartU(a) - getSStartU(b));
+        }
+      }
+    }
+
     sheet.trimMm = trim;
     sheet.kerfMm = kerf;
     cutPlan.steps = buildStrict2StageCutPlanSteps(strips, firstStage, { toU, fromU, originXU, originYU, usableSwU, usableShU, sw, sh, swU, EPSU, kerfU, trim });
@@ -8831,18 +9039,27 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
     const wastes = [];
 
     if (firstStage === 'horizontal') {
+      const topEdge = strips.reduce((min, s) => Math.min(min, originY + s.start), originY + usableSh);
+      const topH = clamp0Dim(topEdge - originY - ((topEdge - originY > kerf + EPS) ? kerf : 0));
+      if (topH > EPS) {
+        wastes.push({ x: roundDim(originX), y: roundDim(originY), w: roundDim(usableSw), h: roundDim(topH), type: 'scrap' });
+      }
+
       for (const strip of strips) {
-        const stripEndY = strip.start + strip.size;
-        let freeRects = [{ x: originX, y: originY + strip.start, w: usableSw, h: strip.size }];
+        const stripStartY = originY + strip.start;
+        const stripEndY = stripStartY + strip.size;
+        let freeRects = [{ x: originX, y: stripStartY, w: usableSw, h: strip.size }];
 
         for (const r of strip.rects || []) {
+          const needsKerfLeft = (r.x > originX + 0.1);
+          const needsKerfTop = (r.y > stripStartY + 0.1);
           const needsKerfRight = (r.x + r.w < originX + usableSw - 0.1);
-          const needsKerfBottom = (r.y + r.h < originY + stripEndY - 0.1);
-          const occX = r.x;
-          const occY = r.y;
-          const occW = clamp0Dim(Math.min((r.w + (needsKerfRight ? kerf : 0)), (originX + usableSw) - occX));
-          const occH = clamp0Dim(Math.min((r.h + (needsKerfBottom ? kerf : 0)), (originY + stripEndY) - occY));
-          const occ = { x: occX, y: occY, w: occW, h: occH };
+          const needsKerfBottom = (r.y + r.h < stripEndY - 0.1);
+          const occX = Math.max(originX, r.x - (needsKerfLeft ? Math.min(kerf, r.x - originX) : 0));
+          const occY = Math.max(stripStartY, r.y - (needsKerfTop ? Math.min(kerf, r.y - stripStartY) : 0));
+          const occRight = Math.min(originX + usableSw, r.x + r.w + (needsKerfRight ? kerf : 0));
+          const occBottom = Math.min(stripEndY, r.y + r.h + (needsKerfBottom ? kerf : 0));
+          const occ = { x: occX, y: occY, w: clamp0Dim(occRight - occX), h: clamp0Dim(occBottom - occY) };
 
           const next = [];
           for (const fr of freeRects) next.push(...subtractRectFromFree(fr, occ, kerf));
@@ -8859,18 +9076,27 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
         wastes.push({ x: roundDim(originX), y: roundDim(bottomEdge), w: roundDim(usableSw), h: roundDim(bottomH), type: 'scrap' });
       }
     } else {
+      const leftEdge = strips.reduce((min, s) => Math.min(min, originX + s.start), originX + usableSw);
+      const leftW = clamp0Dim(leftEdge - originX - ((leftEdge - originX > kerf + EPS) ? kerf : 0));
+      if (leftW > EPS) {
+        wastes.push({ x: roundDim(originX), y: roundDim(originY), w: roundDim(leftW), h: roundDim(usableSh), type: 'scrap' });
+      }
+
       for (const strip of strips) {
-        const stripEndX = strip.start + strip.size;
-        let freeRects = [{ x: originX + strip.start, y: originY, w: strip.size, h: usableSh }];
+        const stripStartX = originX + strip.start;
+        const stripEndX = stripStartX + strip.size;
+        let freeRects = [{ x: stripStartX, y: originY, w: strip.size, h: usableSh }];
 
         for (const r of strip.rects || []) {
-          const needsKerfRight = (r.x + r.w < originX + stripEndX - 0.1);
+          const needsKerfLeft = (r.x > stripStartX + 0.1);
+          const needsKerfTop = (r.y > originY + 0.1);
+          const needsKerfRight = (r.x + r.w < stripEndX - 0.1);
           const needsKerfBottom = (r.y + r.h < originY + usableSh - 0.1);
-          const occX = r.x;
-          const occY = r.y;
-          const occW = clamp0Dim(Math.min((r.w + (needsKerfRight ? kerf : 0)), (originX + stripEndX) - occX));
-          const occH = clamp0Dim(Math.min((r.h + (needsKerfBottom ? kerf : 0)), (originY + usableSh) - occY));
-          const occ = { x: occX, y: occY, w: occW, h: occH };
+          const occX = Math.max(stripStartX, r.x - (needsKerfLeft ? Math.min(kerf, r.x - stripStartX) : 0));
+          const occY = Math.max(originY, r.y - (needsKerfTop ? Math.min(kerf, r.y - originY) : 0));
+          const occRight = Math.min(stripEndX, r.x + r.w + (needsKerfRight ? kerf : 0));
+          const occBottom = Math.min(originY + usableSh, r.y + r.h + (needsKerfBottom ? kerf : 0));
+          const occ = { x: occX, y: occY, w: clamp0Dim(occRight - occX), h: clamp0Dim(occBottom - occY) };
 
           const next = [];
           for (const fr of freeRects) next.push(...subtractRectFromFree(fr, occ, kerf));
