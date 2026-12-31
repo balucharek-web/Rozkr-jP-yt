@@ -37,9 +37,13 @@ export function AppHeader({
         <div className="header-left">
           <div className="header-logo" aria-hidden="true">
             <svg className="header-logo-mark" viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">
-              <rect x="0" y="0" width="40" height="40" rx="8" fill="#fff" />
-              <path d="M8 31 L20 9 L32 31 Z" fill="#78be20" />
-              <rect x="17" y="21" width="6" height="10" fill="#fff" />
+              <rect x="0" y="0" width="40" height="40" rx="9" fill="#ffffff" />
+              <rect x="4.5" y="6" width="16.5" height="11.5" rx="2.5" fill="#eab676" />
+              <rect x="23" y="6" width="12.5" height="11.5" rx="2.5" fill="#6fb61c" />
+              <line x1="2.5" y1="20" x2="37.5" y2="20" stroke="#475569" strokeWidth="1.6" strokeDasharray="3 2" strokeLinecap="round" />
+              <rect x="4.5" y="22.5" width="9.5" height="11.5" rx="2.5" fill="#d89d56" />
+              <rect x="16" y="22.5" width="11.5" height="11.5" rx="2.5" fill="#334155" />
+              <rect x="29.5" y="22.5" width="6" height="11.5" rx="2" fill="#fde68a" stroke="#d97706" strokeWidth="1.2" strokeDasharray="2.2 1.6" />
             </svg>
             <span className="header-logo-wordmark">Rozkrój Płyt</span>
           </div>

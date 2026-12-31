@@ -1,13 +1,83 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
     <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#84cc26"/>
-      <stop offset="100%" stop-color="#5a9c18"/>
+      <stop offset="0%" stop-color="#87d22a"/>
+      <stop offset="55%" stop-color="#6bb51a"/>
+      <stop offset="100%" stop-color="#4e8f12"/>
     </linearGradient>
+    <linearGradient id="woodMain" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f5c989"/>
+      <stop offset="100%" stop-color="#dfa255"/>
+    </linearGradient>
+    <linearGradient id="woodWarm" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#e5ae67"/>
+      <stop offset="100%" stop-color="#c9883d"/>
+    </linearGradient>
+    <linearGradient id="panelGreen" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#84cc26"/>
+      <stop offset="100%" stop-color="#5d9f16"/>
+    </linearGradient>
+    <linearGradient id="panelDark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="sawBlade" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="100%" stop-color="#cbd5e1"/>
+    </linearGradient>
+    <pattern id="wasteHatch" width="16" height="16" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="16" height="16" fill="#fef3c7"/>
+      <line x1="0" y1="0" x2="0" y2="16" stroke="#f59e0b" stroke-width="5" stroke-opacity="0.45"/>
+    </pattern>
+    <filter id="sheetShadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#1f3b05" flood-opacity="0.28"/>
+    </filter>
   </defs>
+
+  <!-- Outer rounded brand badge -->
   <rect x="0" y="0" width="512" height="512" rx="108" fill="url(#bg)"/>
-  <!-- Clean brand mark derived from the app header logo -->
-  <rect x="76" y="76" width="360" height="360" rx="56" fill="#ffffff"/>
-  <path d="M132 372 L256 124 L380 372 Z" fill="#6fb61c"/>
-  <rect x="226" y="274" width="60" height="98" rx="4" fill="#ffffff"/>
+  <!-- Subtle inner rim highlight -->
+  <rect x="4" y="4" width="504" height="504" rx="104" fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="2.5"/>
+
+  <!-- White carpentry board representing the raw sheet (2800 x 2070 proportion) -->
+  <rect x="74" y="102" width="364" height="308" rx="30" fill="#ffffff" filter="url(#sheetShadow)"/>
+
+  <!-- Top strip (Stage 1 upper zone) -->
+  <!-- Top-left large oak panel -->
+  <rect x="96" y="124" width="198" height="124" rx="12" fill="url(#woodMain)"/>
+  <!-- Subtle wood grain lines -->
+  <line x1="112" y1="154" x2="278" y2="154" stroke="#b87830" stroke-opacity="0.28" stroke-width="4" stroke-linecap="round"/>
+  <line x1="112" y1="186" x2="256" y2="186" stroke="#b87830" stroke-opacity="0.22" stroke-width="4" stroke-linecap="round"/>
+  <line x1="128" y1="218" x2="278" y2="218" stroke="#b87830" stroke-opacity="0.28" stroke-width="4" stroke-linecap="round"/>
+
+  <!-- Top-right tall cut panel (rich carpentry green) -->
+  <rect x="312" y="124" width="104" height="124" rx="12" fill="url(#panelGreen)"/>
+  <line x1="330" y1="146" x2="398" y2="146" stroke="#ffffff" stroke-opacity="0.28" stroke-width="4" stroke-linecap="round"/>
+  <line x1="330" y1="168" x2="380" y2="168" stroke="#ffffff" stroke-opacity="0.20" stroke-width="4" stroke-linecap="round"/>
+
+  <!-- Bottom strip (Stage 1 lower zone) -->
+  <!-- Bottom-left panel (warm darker oak) -->
+  <rect x="96" y="274" width="96" height="114" rx="12" fill="url(#woodWarm)"/>
+  <line x1="112" y1="306" x2="176" y2="306" stroke="#7c4a12" stroke-opacity="0.25" stroke-width="4" stroke-linecap="round"/>
+  <line x1="112" y1="334" x2="164" y2="334" stroke="#7c4a12" stroke-opacity="0.20" stroke-width="4" stroke-linecap="round"/>
+  <line x1="112" y1="362" x2="176" y2="362" stroke="#7c4a12" stroke-opacity="0.22" stroke-linecap="round" stroke-width="4"/>
+
+  <!-- Bottom-center panel (modern slate front) -->
+  <rect x="210" y="274" width="122" height="114" rx="12" fill="url(#panelDark)"/>
+  <line x1="228" y1="298" x2="314" y2="298" stroke="#94a3b8" stroke-opacity="0.35" stroke-width="4" stroke-linecap="round"/>
+  <line x1="228" y1="318" x2="290" y2="318" stroke="#94a3b8" stroke-opacity="0.25" stroke-width="4" stroke-linecap="round"/>
+
+  <!-- Bottom-right offcut / remnant block (hatched amber with dashed border) -->
+  <rect x="350" y="274" width="66" height="114" rx="12" fill="url(#wasteHatch)" stroke="#d97706" stroke-width="4.5" stroke-dasharray="10 7"/>
+
+  <!-- Horizontal guillotine saw kerf line across the full sheet -->
+  <line x1="58" y1="261" x2="432" y2="261" stroke="#475569" stroke-width="4.5" stroke-dasharray="12 8" stroke-linecap="round"/>
+
+  <!-- Minimal circular saw blade riding the guillotine cut line on the right edge -->
+  <g transform="translate(432, 261)">
+    <circle cx="0" cy="0" r="29" fill="#334155" opacity="0.22" transform="translate(0, 4)"/>
+    <path d="M 0,-31 L 6.5,-24 L 15.5,-26.8 L 16.5,-16.5 L 26.8,-15.5 L 24,-6.5 L 31,0 L 24,6.5 L 26.8,15.5 L 16.5,16.5 L 15.5,26.8 L 6.5,24 L 0,31 L -6.5,24 L -15.5,26.8 L -16.5,16.5 L -26.8,15.5 L -24,6.5 L -31,0 L -24,-6.5 L -26.8,-15.5 L -16.5,-16.5 L -15.5,-26.8 L -6.5,-24 Z" fill="url(#sawBlade)" stroke="#334155" stroke-width="3.2" stroke-linejoin="round"/>
+    <circle cx="0" cy="0" r="9.5" fill="#475569"/>
+    <circle cx="0" cy="0" r="4.2" fill="#f8fafc"/>
+  </g>
 </svg>
