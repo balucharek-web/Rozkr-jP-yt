@@ -14566,30 +14566,23 @@ function normalizeSheetOrientationForBaseEdge(sheet, kerf = 0) {
     });
   }
 
+  const flipPlainRect = (rect) => {
+    if (!rect || typeof rect !== 'object') return rect;
+    const next = { ...rect };
+    if (flipY) {
+      next.y = roundDim(Math.max(0, sh - ((Number(rect.y) || 0) + (Number(rect.h) || 0))));
+    } else {
+      next.x = roundDim(Math.max(0, sw - ((Number(rect.x) || 0) + (Number(rect.w) || 0))));
+    }
+    return next;
+  };
+
   if (Array.isArray(sheet.wastes)) {
-    sheet.wastes = sheet.wastes.map(w => {
-      if (!w || typeof w !== 'object') return w;
-      const next = { ...w };
-      if (flipY) {
-        next.y = roundDim(Math.max(0, sh - ((Number(w.y) || 0) + (Number(w.h) || 0))));
-      } else {
-        next.x = roundDim(Math.max(0, sw - ((Number(w.x) || 0) + (Number(w.w) || 0))));
-      }
-      return next;
-    });
+    sheet.wastes = sheet.wastes.map(flipPlainRect);
   }
 
   if (Array.isArray(sheet.freeRects)) {
-    sheet.freeRects = sheet.freeRects.map(fr => {
-      if (!fr || typeof fr !== 'object') return fr;
-      const next = { ...fr };
-      if (flipY) {
-        next.y = roundDim(Math.max(0, sh - ((Number(fr.y) || 0) + (Number(fr.h) || 0))));
-      } else {
-        next.x = roundDim(Math.max(0, sw - ((Number(fr.x) || 0) + (Number(fr.w) || 0))));
-      }
-      return next;
-    });
+    sheet.freeRects = sheet.freeRects.map(flipPlainRect);
   }
 
   // Zaktualizuj metadane strict2Stage, aby walidacja doesStrict2StageMatchRects pozostała w 100% zgodna
@@ -14673,7 +14666,12 @@ function normalizeSheetOrientationForBaseEdge(sheet, kerf = 0) {
     return copy;
   });
 
-  sheet.cutPlan = { ...sheet.cutPlan, steps: nextSteps };
+  const nextWasteRects = Array.isArray(sheet.cutPlan.wasteRects)
+    ? sheet.cutPlan.wasteRects.map(flipPlainRect)
+    : sheet.cutPlan.wasteRects;
+  sheet.cutPlan = nextWasteRects !== undefined
+    ? { ...sheet.cutPlan, steps: nextSteps, wasteRects: nextWasteRects }
+    : { ...sheet.cutPlan, steps: nextSteps };
   if (typeof storeCutPlanInCache === 'function') storeCutPlanInCache(sheet, sheet.cutPlan);
   return true;
 }

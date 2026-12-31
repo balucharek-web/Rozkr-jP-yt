@@ -693,4 +693,98 @@ test('normalizeSheetOrientationForBaseEdge odbija również sheet.freeRects oraz
   assert.match(ENGINE_SOURCE, /if \(planMode !== 'layout-slicing' && planMode !== 'strict-2stage'\) continue;/);
 });
 
+test('regresja Płyta 5 (2440x1220, Blat 80 1240x450): normalizeSheetOrientationForBaseEdge odbija cutPlan.wasteRects i zapisuje je w cache', () => {
+  const ctx = loadEngineSandbox({
+    cutPlanCache: new Map(),
+    deepClonePlainData: (v) => JSON.parse(JSON.stringify(v)),
+  });
+  vm.runInContext(
+    [
+      extractFunction(ENGINE_SOURCE, 'buildCutPlanCacheKey'),
+      extractFunction(ENGINE_SOURCE, 'storeCutPlanInCache'),
+      extractFunction(ENGINE_SOURCE, 'getCutPlanFromCache'),
+      extractFunction(ENGINE_SOURCE, 'normalizeSheetOrientationForBaseEdge'),
+    ].join('\n\n'),
+    ctx,
+  );
 
+  const sheet = {
+    sheetW: 2440,
+    sheetH: 1220,
+    kerfMm: 3,
+    trimMm: 0,
+    rects: [{ id: 'blat80', name: 'Blat 80', x: 0, y: 0, w: 1240, h: 450 }],
+    wastes: [
+      { x: 1243, y: 0, w: 1197, h: 1220, type: 'usable' },
+      { x: 0, y: 453, w: 1240, h: 767, type: 'usable' },
+    ],
+    freeRects: [
+      { x: 1243, y: 0, w: 1197, h: 1220 },
+      { x: 0, y: 453, w: 1240, h: 767 },
+    ],
+    cutPlan: {
+      mode: 'layout-slicing',
+      steps: [
+        {
+          stage: 1, direction: 'vertical', cutSide: 'far', isWasteCut: true,
+          position: 1240, lengthMm: 1220, startMm: 0, endMm: 1220,
+          panelW: 2440, panelH: 1220, cutSizeMm: 1197, remnantSizeMm: 1240,
+        },
+        {
+          stage: 2, direction: 'horizontal', cutSide: 'near', isWasteCut: false,
+          position: 450, lengthMm: 1240, startMm: 0, endMm: 1240,
+          panelW: 1240, panelH: 1220, cutSizeMm: 450, remnantSizeMm: 767,
+        },
+      ],
+      wasteRects: [
+        { x: 1243, y: 0, w: 1197, h: 1220 },
+        { x: 0, y: 453, w: 1240, h: 767 },
+      ],
+    },
+  };
+
+  assert.equal(ctx.normalizeSheetOrientationForBaseEdge(sheet, 3), true);
+
+  // Formatka odbita na prawą stronę
+  assert.equal(sheet.rects[0].x, 1200);
+  assert.equal(sheet.rects[0].y, 0);
+
+  // Kroki cięcia odbite zgodnie z kierunkiem stolarskim
+  assert.equal(sheet.cutPlan.steps[0].position, 1197);
+  assert.equal(sheet.cutPlan.steps[0].cutSide, 'near');
+  assert.equal(sheet.cutPlan.steps[1].startMm, 1200);
+  assert.equal(sheet.cutPlan.steps[1].endMm, 2440);
+
+  // Zarówno wastes, freeRects jak i cutPlan.wasteRects muszą być odbite i zgodne 1:1
+  const expectedWastes = [
+    { x: 0, y: 0, w: 1197, h: 1220 },
+    { x: 1200, y: 453, w: 1240, h: 767 },
+  ];
+  assert.deepEqual(
+    sheet.wastes.map((w) => ({ x: w.x, y: w.y, w: w.w, h: w.h })),
+    expectedWastes,
+  );
+  assert.deepEqual(
+    sheet.freeRects.map((w) => ({ x: w.x, y: w.y, w: w.w, h: w.h })),
+    expectedWastes,
+  );
+  assert.deepEqual(
+    sheet.cutPlan.wasteRects.map((w) => ({ x: w.x, y: w.y, w: w.w, h: w.h })),
+    expectedWastes,
+  );
+
+  // Żaden odpad nie może nachodzić na Blat 80 (x=1200..2440, y=0..450)
+  const part = sheet.rects[0];
+  for (const w of sheet.cutPlan.wasteRects) {
+    const overlaps = w.x < part.x + part.w && w.x + w.w > part.x && w.y < part.y + part.h && w.y + w.h > part.y;
+    assert.equal(overlaps, false, `Odpad ${JSON.stringify(w)} nachodzi na formatkę Blat 80`);
+  }
+
+  // Wpis w cutPlanCache również musi zawierać odbite wasteRects (symulacja cache-hit w rebuildCutPlanFromLayout)
+  const cached = ctx.getCutPlanFromCache(sheet);
+  assert.ok(cached, 'Plan po odbiciu powinien być zapisany w cutPlanCache');
+  assert.deepEqual(
+    cached.wasteRects.map((w) => ({ x: w.x, y: w.y, w: w.w, h: w.h })),
+    expectedWastes,
+  );
+});
