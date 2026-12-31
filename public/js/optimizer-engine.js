@@ -301,7 +301,7 @@ const OPTIMIZATION_MODES = Object.freeze(['auto', 'fast', 'standard', 'deep']);
 let optimizationMode = 'auto';
 let activeOptimizationProfile = OPTIMIZATION_PROFILE_PRESETS.standard;
 const OPTIMIZATION_TARGETS = Object.freeze(['waste', 'sheets', 'production', 'remnants']);
-let optimizationTarget = 'production';
+let optimizationTarget = 'waste';
 const CUT_ALGORITHM_MODES = Object.freeze(['strict-2stage', 'cutlist-multi']);
 let cutAlgorithmMode = 'cutlist-multi';
 const FIRST_CUT_DIRECTIONS = Object.freeze(['auto', 'horizontal', 'vertical']);
@@ -381,20 +381,25 @@ function getCutListRowByIndex(index) {
   return list.querySelector(`.cut-step[data-step-index='${index}']`) || list.querySelector(`.cut-step[data-cut-display-index='${index}']`);
 }
 
+function isCutPlanDisabled(sheet) {
+  return !!(sheet && (sheet.cutPlanDisabled || (sheet.cutPlan && sheet.cutPlan.mode === 'disabled')));
+}
+
 function getSheetCutPlanSteps(sheet) {
+  if (isCutPlanDisabled(sheet)) return [];
   return sheet && sheet.cutPlan && Array.isArray(sheet.cutPlan.steps) ? sheet.cutPlan.steps : [];
 }
 
 function isManualCutPlanEditActive(sheet) {
-  return !!(sheet && sheet.manualCutPlanEditActive && Array.isArray(sheet.manualCutPlanSourceSteps));
+  return !!(sheet && !isCutPlanDisabled(sheet) && sheet.manualCutPlanEditActive && Array.isArray(sheet.manualCutPlanSourceSteps));
 }
 
 function isManualCutPlanConfirmed(sheet) {
-  return !!(sheet && sheet.cutPlan && sheet.cutPlan.mode === 'manual-confirmed');
+  return !!(sheet && !isCutPlanDisabled(sheet) && sheet.cutPlan && sheet.cutPlan.mode === 'manual-confirmed');
 }
 
 function shouldPreserveManualCutPlan(sheet) {
-  return isManualCutPlanEditActive(sheet) || isManualCutPlanConfirmed(sheet);
+  return isCutPlanDisabled(sheet) || isManualCutPlanEditActive(sheet) || isManualCutPlanConfirmed(sheet);
 }
 
 function getManualCutPlanSourceSteps(sheet) {
@@ -570,6 +575,7 @@ function getManualCutPlanDisplaySteps(sheet) {
 }
 
 function getSheetCutPlanDisplaySteps(sheet) {
+  if (isCutPlanDisabled(sheet)) return [];
   const manualSteps = getManualCutPlanDisplaySteps(sheet);
   return manualSteps.length > 0 ? manualSteps : getSheetCutPlanSteps(sheet);
 }
@@ -596,7 +602,8 @@ function isManualCutPlanStepSelected(sheet, sourceIndex) {
 
 function clearManualCutPlanState(sheet) {
   if (!sheet) return false;
-  const hadManualState = !!(sheet.manualCutPlanEditActive || sheet.manualCutPlanSourceSteps || sheet.manualCutPlanSourceMode || sheet.manualCutPlanOriginalSteps || sheet.manualCutPlanOriginalMode);
+  const hadManualState = !!(sheet.cutPlanDisabled || sheet.manualCutPlanEditActive || sheet.manualCutPlanSourceSteps || sheet.manualCutPlanSourceMode || sheet.manualCutPlanOriginalSteps || sheet.manualCutPlanOriginalMode);
+  delete sheet.cutPlanDisabled;
   delete sheet.manualCutPlanEditActive;
   delete sheet.manualCutPlanSourceSteps;
   delete sheet.manualCutPlanSourceMode;
@@ -614,16 +621,23 @@ function clearManualCutPlanState(sheet) {
 function syncManualCutPlanButton(sheet = (sheets && sheets.length > 0 ? sheets[selectedSheet] : null)) {
   const button = el('btnManualCutPlan');
   const acceptButton = el('btnAcceptManualCutPlan');
+  const disableButton = el('btnDisableCutPlan');
   if (!button) return;
   const hasSheet = !!sheet;
+  const disabled = isCutPlanDisabled(sheet);
+  const manualActive = isManualCutPlanEditActive(sheet);
   const hasCurrentSteps = getSheetCutPlanSteps(sheet).length > 0;
   const hasSourceSteps = getManualCutPlanSourceSteps(sheet).length > 0;
-  button.disabled = !hasSheet || (!hasCurrentSteps && !hasSourceSteps);
-  const manualActive = isManualCutPlanEditActive(sheet);
+  button.disabled = !hasSheet || disabled || (!hasCurrentSteps && !hasSourceSteps);
   button.textContent = manualActive ? 'Resetuj plan' : 'Zmień plan';
   if (acceptButton) {
     acceptButton.style.display = manualActive ? '' : 'none';
     acceptButton.disabled = !manualActive || getSheetCutPlanSteps(sheet).length === 0;
+  }
+  if (disableButton) {
+    disableButton.style.display = (hasSheet && (manualActive || disabled)) ? '' : 'none';
+    disableButton.disabled = !hasSheet;
+    disableButton.textContent = disabled ? 'Włącz plan' : 'Wyłącz plan';
   }
 }
 
@@ -634,6 +648,7 @@ function renderCutList(){
   ensureCutListInteractionsBound(list);
 
   const sheet = sheets && sheets.length > 0 ? sheets[selectedSheet] : null;
+  const disabled = isCutPlanDisabled(sheet);
   const steps = getSheetCutPlanSteps(sheet);
   const manualActive = isManualCutPlanEditActive(sheet);
   syncManualCutPlanButton(sheet);
@@ -643,9 +658,11 @@ function renderCutList(){
       list.innerHTML = '';
     } else {
       wrap.style.display = '';
-      list.innerHTML = manualActive
-        ? '<div style="padding:14px 12px;color:#64748b;font-size:12px;line-height:1.5">Plan cięć został wyczyszczony dla tej płyty.<br><small>Klikaj linie cięcia na podglądzie w kolejności pracy stolarza.</small></div>'
-        : '<div style="padding:14px 12px;color:#64748b;font-size:12px;line-height:1.5">Brak planu cięć dla tej płyty.<br><small>Kliknij "Oblicz rozkrój" ponownie, aby wygenerować plan.</small></div>';
+      list.innerHTML = disabled
+        ? '<div style="padding:14px 12px;color:#64748b;font-size:12px;line-height:1.5">Plan cięć został wyłączony dla tej płyty.<br><small>Kliknij „Włącz plan”, aby przywrócić linie cięcia.</small></div>'
+        : manualActive
+          ? '<div style="padding:14px 12px;color:#64748b;font-size:12px;line-height:1.5">Plan cięć został wyczyszczony dla tej płyty.<br><small>Klikaj linie cięcia na podglądzie w kolejności pracy stolarza.</small></div>'
+          : '<div style="padding:14px 12px;color:#64748b;font-size:12px;line-height:1.5">Brak planu cięć dla tej płyty.<br><small>Kliknij "Oblicz rozkrój" ponownie, aby wygenerować plan.</small></div>';
     }
     if (hoveredCutStepIndex !== null) setHoveredCutStep(null);
     syncCutListHeightWithPreview();
@@ -818,6 +835,51 @@ function acceptManualCutPlanEdit() {
   setHoveredCutStep(null);
   drawSheet(sheet);
   renderCutList();
+  updateSummary();
+}
+
+function toggleDisableCutPlan() {
+  const sheet = sheets && sheets.length > 0 ? sheets[selectedSheet] : null;
+  if (!sheet) return;
+  if (isCutPlanDisabled(sheet)) {
+    delete sheet.cutPlanDisabled;
+    const originalSteps = getManualCutPlanOriginalSteps(sheet);
+    if (originalSteps.length > 0) {
+      sheet.cutPlan = {
+        mode: sheet.manualCutPlanOriginalMode || 'manual-source',
+        steps: deepClonePlainData(originalSteps)
+      };
+      sheet.cutMetrics = buildCutPlanMetrics(sheet.cutPlan);
+    } else {
+      sheet.cutPlan = null;
+      sheet.cutMetrics = null;
+      rebuildCutPlanFromLayout(sheet);
+    }
+  } else {
+    const sourceSteps = getManualCutPlanOriginalSteps(sheet);
+    if (sourceSteps.length === 0) {
+      const currentSteps = getSheetCutPlanDisplaySteps(sheet);
+      if (currentSteps.length > 0) {
+        rememberManualCutPlanOriginal(
+          sheet,
+          currentSteps,
+          sheet.manualCutPlanSourceMode || (sheet.cutPlan && sheet.cutPlan.mode) || 'manual-source'
+        );
+      }
+    }
+    sheet.cutPlanDisabled = true;
+    sheet.manualCutPlanEditActive = false;
+    delete sheet.manualCutPlanSourceSteps;
+    delete sheet.manualCutPlanSourceMode;
+    sheet.cutPlan = { mode: 'disabled', steps: [] };
+    sheet.cutMetrics = buildCutPlanMetrics(sheet.cutPlan);
+  }
+  manualCutPlanEditToken++;
+  setCutStepClickedIndex(null);
+  setHoveredCutStep(null);
+  drawSheet(sheet);
+  renderCutList();
+  renderThumbs();
   updateSummary();
 }
 
@@ -2324,7 +2386,7 @@ function handleOptimizationModeChange(mode) {
 
 function normalizeOptimizationTarget(target) {
   const normalized = String(target == null ? '' : target).trim().toLowerCase();
-  return OPTIMIZATION_TARGETS.includes(normalized) ? normalized : 'production';
+  return OPTIMIZATION_TARGETS.includes(normalized) ? normalized : 'waste';
 }
 
 function getOptimizationTarget() {
@@ -3684,16 +3746,74 @@ function snapValue(value, targets, threshold = 20){
 }
 
 function collectSnapLines(sheet, draggedRect){
-  const xs = [0, sheet.sheetW];
-  const ys = [0, sheet.sheetH];
+  const kerf = Math.max(0, Number(sheet && sheet.kerfMm != null ? sheet.kerfMm : (el('kerf') && el('kerf').value ? parseFloat(el('kerf').value) : 0)) || 0);
+  const trim = Math.max(0, Number(sheet && sheet.trimMm != null ? sheet.trimMm : (typeof sheetTrimMm !== 'undefined' ? Number(sheetTrimMm) : 0)) || 0);
+  const leftXs = [0];
+  const rightXs = [sheet.sheetW];
+  const topYs = [0];
+  const bottomYs = [sheet.sheetH];
 
-  for(const r of sheet.rects){
-    if(r.id === draggedRect.rect.id) continue;
-    xs.push(r.x, r.x + r.w);
-    ys.push(r.y, r.y + r.h);
+  if (trim > DIM_EPS && trim < sheet.sheetW - trim && trim < sheet.sheetH - trim) {
+    leftXs.push(trim, sheet.sheetW - trim);
+    rightXs.push(trim, sheet.sheetW - trim);
+    topYs.push(trim, sheet.sheetH - trim);
+    bottomYs.push(trim, sheet.sheetH - trim);
   }
 
-  return { xs, ys };
+  // Przyciąganie do krawędzi innych formatek oraz z dokładnym uwzględnieniem rzazu (kerf)
+  const dragId = draggedRect && draggedRect.rect ? draggedRect.rect.id : (draggedRect ? draggedRect.id : null);
+  for (const r of (sheet.rects || [])) {
+    if (r.id === dragId) continue;
+    const rx = roundDim(r.x);
+    const rx2 = roundDim(r.x + r.w);
+    const ry = roundDim(r.y);
+    const ry2 = roundDim(r.y + r.h);
+    leftXs.push(rx, rx2);
+    rightXs.push(rx, rx2);
+    topYs.push(ry, ry2);
+    bottomYs.push(ry, ry2);
+    if (kerf > DIM_EPS) {
+      leftXs.push(roundDim(rx2 + kerf));
+      rightXs.push(roundDim(rx - kerf));
+      topYs.push(roundDim(ry2 + kerf));
+      bottomYs.push(roundDim(ry - kerf));
+    }
+  }
+
+  // Przyciąganie do aktywnych linii cięcia (po obu stronach rzazu piły)
+  const cutSteps = getSheetCutPlanDisplaySteps(sheet);
+  for (const s of cutSteps) {
+    if (!s || typeof s.position !== 'number' || !Number.isFinite(s.position)) continue;
+    const p = roundDim(s.position);
+    if (s.direction === 'vertical') {
+      leftXs.push(p);
+      rightXs.push(p);
+      if (kerf > DIM_EPS) {
+        leftXs.push(roundDim(p + kerf));
+        rightXs.push(roundDim(p - kerf));
+      }
+    } else if (s.direction === 'horizontal') {
+      topYs.push(p);
+      bottomYs.push(p);
+      if (kerf > DIM_EPS) {
+        topYs.push(roundDim(p + kerf));
+        bottomYs.push(roundDim(p - kerf));
+      }
+    }
+  }
+
+  const dedupe = (arr) => Array.from(new Set(arr.filter(v => Number.isFinite(v))));
+  const xs = dedupe(leftXs.concat(rightXs));
+  const ys = dedupe(topYs.concat(bottomYs));
+  return {
+    xs,
+    ys,
+    leftXs: dedupe(leftXs),
+    rightXs: dedupe(rightXs),
+    topYs: dedupe(topYs),
+    bottomYs: dedupe(bottomYs),
+    kerf
+  };
 }
 function clearSnapGuides() {
   ['snapGuideX','snapGuideY'].forEach(function(id){
@@ -17218,54 +17338,115 @@ bindMainSvgEvent('mousemove', function(e){
   let newX = (pos.x - dragOffset.x - (svgOffsetX || svgPadding)) / svgScale;
   let newY = (pos.y - dragOffset.y - (svgOffsetY || svgPadding)) / svgScale;
 
-  const snapMM = Math.max(15, 30 / svgScale);
-  function snapValue(value, targets){
-    let closest = value;
-    let minDist = snapMM;
-    let snappedTo = null;
-    for(const t of targets){
-      const dist = Math.abs(value - t);
-      if(dist < minDist) {
-        minDist = dist;
-        closest = t;
-        snappedTo = t;
-      }
-    }
-    return { val: closest, snappedTo };
-  }
-
-  const xs = [0, sheet.sheetW];
-  const ys = [0, sheet.sheetH];
-  for(const r of sheet.rects){
-    if(r.id === rect.id) continue;
-    xs.push(r.x, r.x + r.w);
-    ys.push(r.y, r.y + r.h);
-  }
-
+  const snapMM = Math.max(18, 28 / (svgScale || 1));
+  const snapData = collectSnapLines(sheet, draggedRect);
   const rawX = newX;
   const rawY = newY;
 
-  const sl = snapValue(newX, xs);
-  const sr = snapValue(newX + rect.w, xs);
-  const useLeft = Math.abs(sl.val - rawX) <= Math.abs((sr.val - rect.w) - rawX);
-  newX = useLeft ? sl.val : (sr.val - rect.w);
-  const snappedToX = useLeft ? sl.snappedTo : sr.snappedTo;
+  function collectAxisCandidates(rawPos, size, startTargets, endTargets, maxLimit) {
+    const cands = [];
+    for (const t of startTargets) {
+      const dist = Math.abs(rawPos - t);
+      if (dist <= snapMM) {
+        const clamped = roundDim(Math.max(0, Math.min(t, maxLimit - size)));
+        if (Math.abs(clamped - t) <= DIM_EPS) {
+          cands.push({ pos: clamped, guide: t, dist });
+        }
+      }
+    }
+    for (const t of endTargets) {
+      const candidatePos = t - size;
+      const dist = Math.abs(rawPos - candidatePos);
+      if (dist <= snapMM) {
+        const clamped = roundDim(Math.max(0, Math.min(candidatePos, maxLimit - size)));
+        if (Math.abs((clamped + size) - t) <= DIM_EPS) {
+          cands.push({ pos: clamped, guide: t, dist });
+        }
+      }
+    }
+    cands.sort((a, b) => a.dist - b.dist);
+    return cands;
+  }
 
-  const st = snapValue(newY, ys);
-  const sb = snapValue(newY + rect.h, ys);
-  const useTop = Math.abs(st.val - rawY) <= Math.abs((sb.val - rect.h) - rawY);
-  newY = useTop ? st.val : (sb.val - rect.h);
-  const snappedToY = useTop ? st.snappedTo : sb.snappedTo;
+  const xCands = collectAxisCandidates(rawX, rect.w, snapData.leftXs, snapData.rightXs, sheet.sheetW);
+  const yCands = collectAxisCandidates(rawY, rect.h, snapData.topYs, snapData.bottomYs, sheet.sheetH);
 
-  newX = Math.max(0, Math.min(newX, sheet.sheetW - rect.w));
-  newY = Math.max(0, Math.min(newY, sheet.sheetH - rect.h));
+  const clampedRawX = roundDim(Math.max(0, Math.min(rawX, sheet.sheetW - rect.w)));
+  const clampedRawY = roundDim(Math.max(0, Math.min(rawY, sheet.sheetH - rect.h)));
+  const canPlaceAt = (tx, ty) => !checkCollisionOnMove(sheet, { id: rect.id, x: tx, y: ty, w: rect.w, h: rect.h });
+  const hasKerfClearanceAt = (tx, ty) => {
+    if (!canPlaceAt(tx, ty)) return false;
+    const k = snapData.kerf;
+    if (k <= DIM_EPS) return true;
+    for (const r of (sheet.rects || [])) {
+      if (r.id === rect.id) continue;
+      const overlapY = !(ty + rect.h <= r.y + DIM_EPS || r.y + r.h <= ty + DIM_EPS);
+      const overlapX = !(tx + rect.w <= r.x + DIM_EPS || r.x + r.w <= tx + DIM_EPS);
+      if (overlapY) {
+        if (tx >= r.x + r.w - DIM_EPS && tx < r.x + r.w + k - DIM_EPS) return false;
+        if (tx + rect.w <= r.x + DIM_EPS && tx + rect.w > r.x - k + DIM_EPS) return false;
+      }
+      if (overlapX) {
+        if (ty >= r.y + r.h - DIM_EPS && ty < r.y + r.h + k - DIM_EPS) return false;
+        if (ty + rect.h <= r.y + DIM_EPS && ty + rect.h > r.y - k + DIM_EPS) return false;
+      }
+    }
+    return true;
+  };
 
-  const didSnapX = snappedToX !== null && Math.abs(newX - rawX) > 0.5;
-  const didSnapY = snappedToY !== null && Math.abs(newY - rawY) > 0.5;
+  let chosenX = xCands.length > 0 ? xCands[0].pos : clampedRawX;
+  let chosenY = yCands.length > 0 ? yCands[0].pos : clampedRawY;
+  let snappedToX = xCands.length > 0 ? xCands[0].guide : null;
+  let snappedToY = yCands.length > 0 ? yCands[0].guide : null;
+
+  // Preferuj bezkolizyjne przyciągnięcie z pełnym odstępem na rzaz piły (kerf),
+  // aby po wycięciu zgadzał się wymiar i nie zostawały niewidoczne odstępy.
+  if (!hasKerfClearanceAt(chosenX, chosenY)) {
+    const xTries = xCands.slice(0, 8).concat([{ pos: clampedRawX, guide: null, dist: Infinity }]);
+    const yTries = yCands.slice(0, 8).concat([{ pos: clampedRawY, guide: null, dist: Infinity }]);
+    let bestScore = Infinity;
+    let resolved = false;
+    for (const xc of xTries) {
+      for (const yc of yTries) {
+        if (!hasKerfClearanceAt(xc.pos, yc.pos)) continue;
+        const score = (xc.guide !== null ? xc.dist : snapMM * 1.5) + (yc.guide !== null ? yc.dist : snapMM * 1.5);
+        if (score < bestScore) {
+          bestScore = score;
+          chosenX = xc.pos;
+          chosenY = yc.pos;
+          snappedToX = xc.guide;
+          snappedToY = yc.guide;
+          resolved = true;
+        }
+      }
+    }
+    if (!resolved && !canPlaceAt(chosenX, chosenY)) {
+      bestScore = Infinity;
+      for (const xc of xTries) {
+        for (const yc of yTries) {
+          if (!canPlaceAt(xc.pos, yc.pos)) continue;
+          const score = (xc.guide !== null ? xc.dist : snapMM * 1.5) + (yc.guide !== null ? yc.dist : snapMM * 1.5);
+          if (score < bestScore) {
+            bestScore = score;
+            chosenX = xc.pos;
+            chosenY = yc.pos;
+            snappedToX = xc.guide;
+            snappedToY = yc.guide;
+          }
+        }
+      }
+    }
+  }
+
+  newX = chosenX;
+  newY = chosenY;
+
+  const didSnapX = snappedToX !== null && Math.abs(newX - clampedRawX) <= snapMM + DIM_EPS;
+  const didSnapY = snappedToY !== null && Math.abs(newY - clampedRawY) <= snapMM + DIM_EPS;
   showSnapGuides(didSnapX ? snappedToX : null, didSnapY ? snappedToY : null, sheet);
 
-  const attemptedX = Math.round(newX);
-  const attemptedY = Math.round(newY);
+  const attemptedX = roundDim(newX);
+  const attemptedY = roundDim(newY);
 
   const prevX = rect.x;
   const prevY = rect.y;

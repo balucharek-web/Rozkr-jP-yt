@@ -6,19 +6,8 @@ export interface UpdateBannerProps {
   onDismiss: () => void;
 }
 
-function formatUpdateHeading(count: number | null): string {
-  if (count === null || !Number.isFinite(count) || count <= 0) {
-    return 'Dostępna jest nowa wersja aplikacji';
-  }
-  if (count === 1) {
-    return 'Dostępna jest 1 nowa aktualizacja';
-  }
-  const mod10 = count % 10;
-  const mod100 = count % 100;
-  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) {
-    return `Dostępne są ${count} nowe aktualizacje`;
-  }
-  return `Dostępnych jest ${count} nowych aktualizacji`;
+function formatUpdateHeading(_count: number | null): string {
+  return 'Dostępna jest nowa aktualizacja';
 }
 
 export function UpdateBanner({

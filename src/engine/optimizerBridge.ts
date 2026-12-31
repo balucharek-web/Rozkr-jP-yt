@@ -20,6 +20,7 @@ export interface EngineGlobalFunctions {
   handleSheetDraftKeydown?: (event: KeyboardEvent, rowId: string) => void;
   startManualCutPlanEdit?: () => void;
   acceptManualCutPlanEdit?: () => void;
+  toggleDisableCutPlan?: () => void;
   CutlistProBridge?: CutlistEngineBridge;
   __edgeThicknessMm?: number;
   __trimPerEdge?: TrimPerEdge;

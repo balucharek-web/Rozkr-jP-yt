@@ -72,6 +72,7 @@ export function usePWA(): UsePwaResult {
   const swRegistrationRef = useRef<ServiceWorkerRegistration | null>(null);
   const updateSWRef = useRef<((reloadPage?: boolean) => Promise<void>) | null>(null);
   const dismissedBuildIdRef = useRef<string | null>(null);
+  const sessionDismissedRef = useRef(false);
   const checkingRef = useRef(false);
   const lastCheckAtRef = useRef(0);
   const reloadingRef = useRef(false);
@@ -112,7 +113,7 @@ export function usePWA(): UsePwaResult {
       const currentBuildId = CURRENT_BUILD_INFO.buildId;
       if (!currentBuildId || remote.buildId === currentBuildId) return;
 
-      if (dismissedBuildIdRef.current === remote.buildId) return;
+      if (sessionDismissedRef.current || dismissedBuildIdRef.current === remote.buildId) return;
 
       const remoteCount =
         typeof remote.commitCount === 'number' && Number.isFinite(remote.commitCount) && remote.commitCount > 0
@@ -142,8 +143,9 @@ export function usePWA(): UsePwaResult {
     const updateSW = registerSW({
       immediate: true,
       onNeedRefresh() {
+        if (sessionDismissedRef.current) return;
         setUpdateAvailable(true);
-        // Spróbuj pobrać dokładną liczbę zaległych aktualizacji z version.json
+        // Spróbuj zaktualizować metadane w tle bez pokazywania kolejnego osobnego powiadomienia
         lastCheckAtRef.current = 0;
         void checkRemoteVersion();
       },
@@ -257,8 +259,9 @@ export function usePWA(): UsePwaResult {
   }, []);
 
   const dismissUpdate = useCallback(() => {
+    // Jedno powiadomienie na sesję — nawet jeśli w tle pojawią się kolejne aktualizacje, nie wyskakują następne banery
+    sessionDismissedRef.current = true;
     setUpdateAvailable(false);
-    // Zapamiętaj ostatnio wykryty build w sesji, aby nie wyskakiwał co 5 min do kolejnego otwarcia / kolejnej aktualizacji
     if (typeof window !== 'undefined' && navigator.onLine) {
       void fetch(`./version.json?t=${Date.now()}`, { cache: 'no-store' })
         .then((res) => (res.ok ? res.json() : null))

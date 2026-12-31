@@ -5,8 +5,8 @@ export const LS_PROJECTS_KEY = 'krp_pro_projects_v1';
 export const LS_CURRENT_PROJECT_ID = 'krp_pro_current_project_id_v1';
 
 export const OPTIMIZATION_TARGET_OPTIONS: ReadonlyArray<{ value: OptimizationTarget; label: string }> = [
-  { value: 'production', label: 'Produkcja (cięcie)' },
   { value: 'waste', label: 'Min. odpad' },
+  { value: 'production', label: 'Produkcja (cięcie)' },
   { value: 'sheets', label: 'Min. płyt' },
   { value: 'remnants', label: 'Resztki użytkowe' },
 ];
@@ -44,7 +44,7 @@ export function createEmptyCutlistState(): CutlistSnapshot {
     sheetGrainEnabled: false,
     sheetGrainDirection: 'horizontal',
     optimizationMode: 'auto',
-    optimizationTarget: 'production',
+    optimizationTarget: 'waste',
     availableSheets: [],
     itemGroups: [],
     items: [],

@@ -79,7 +79,7 @@ export function useProjects({ engineReady, user, showToast }: UseProjectsOptions
   });
   const [optimizationTarget, setOptimizationTargetState] = useState<OptimizationTarget | string>(() => {
     const mat = resolveActiveMaterial(initial.project, initial.project.activeMaterialId);
-    return mat?.state?.optimizationTarget || 'production';
+    return mat?.state?.optimizationTarget || 'waste';
   });
   const [summaryStats, setSummaryStats] = useState<SummaryStats>(EMPTY_STATS);
   const [engineTick, setEngineTick] = useState(0);
@@ -208,7 +208,7 @@ export function useProjects({ engineReady, user, showToast }: UseProjectsOptions
       const bridge = getEngineBridge();
       const nextEdge = Number(material.state?.edgeThicknessMm ?? 0);
       const nextTrim: TrimPerEdge = { ...EMPTY_TRIM, ...(material.state?.trimPerEdge ?? {}) };
-      const nextTarget = material.state?.optimizationTarget || 'production';
+      const nextTarget = material.state?.optimizationTarget || 'waste';
 
       setActiveMaterialId(material.id);
       activeMatIdRef.current = material.id;

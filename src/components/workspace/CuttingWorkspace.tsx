@@ -528,7 +528,16 @@ export function CuttingWorkspace({
               style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}
             >
               <span>Lista cięć</span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  id="btnDisableCutPlan"
+                  onClick={() => callEngineFn('toggleDisableCutPlan')}
+                  style={{ display: 'none', borderRadius: '999px', padding: '4px 10px', fontSize: '11px' }}
+                >
+                  Wyłącz plan
+                </button>
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"

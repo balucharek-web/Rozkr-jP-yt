@@ -202,7 +202,7 @@ function sanitizeMaterialsForCloud(rawMaterials: Record<string, unknown>[] | und
         sheetGrainEnabled: Boolean(rawState.sheetGrainEnabled),
         sheetGrainDirection: rawState.sheetGrainDirection === 'vertical' ? 'vertical' : 'horizontal',
         optimizationMode: String(rawState.optimizationMode || 'auto'),
-        optimizationTarget: String(rawState.optimizationTarget || 'production'),
+        optimizationTarget: String(rawState.optimizationTarget || 'waste'),
         availableSheets: sanitizeValueForFirestore(Array.isArray(rawState.availableSheets) ? rawState.availableSheets : []) as unknown[],
         itemGroups: sanitizeValueForFirestore(itemGroups) as unknown[],
         items: stripHeavySheets ? [] : (sanitizeValueForFirestore(Array.isArray(rawState.items) ? rawState.items : []) as unknown[]),
