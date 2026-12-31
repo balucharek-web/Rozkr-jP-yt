@@ -17827,9 +17827,12 @@ function createPrintSheetPage(sheet, i) {
   const svgEl = svgDoc.documentElement;
   sheetWrap.appendChild(document.importNode(svgEl, true));
 
-  page.appendChild(header);
-  page.appendChild(sheetWrap);
-  page.appendChild(footer);
+  const inner = document.createElement('div');
+  inner.className = 'print-page-inner';
+  inner.appendChild(header);
+  inner.appendChild(sheetWrap);
+  inner.appendChild(footer);
+  page.appendChild(inner);
 
   return page;
 }

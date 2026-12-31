@@ -16,6 +16,13 @@ html,body{height:100%;min-height:100%}
     width:100%;
     overflow-x:hidden;
   }
+#root{
+  display:flex;
+  flex-direction:column;
+  flex:1 1 auto;
+  min-height:100%;
+  width:100%;
+}
   .legend-row{display:flex;flex-wrap:wrap;gap:10px 12px;align-items:center}
   .legend-item{display:flex;gap:8px;align-items:center;font-size:12px;color:#0f172a}
   .cut-list-title{font-weight:600;color:#0f172a;font-size:12px;margin-bottom:6px}
@@ -79,7 +86,7 @@ svg text{
   
   @media(min-width: 1101px) {
     .container {
-      grid-template-columns: clamp(280px, 24vw, 340px) minmax(0, 1fr);  /* Szerszy panel formularza dla tabel wejściowych */
+      grid-template-columns: clamp(340px, 24vw, 410px) minmax(0, 1fr);  /* Szerszy panel formularza dla tabel wejściowych i opcji */
     }
   }
   
@@ -264,10 +271,11 @@ input[type="number"], input[type="text"], select{width:100%;padding:8px 12px;bor
 .panel-summary-card #efficiencyList{font-size:11px !important;line-height:1.25}
 @media(min-width: 1200px) {
   body { overflow:hidden; }
+  #root { height:100%; overflow:hidden; }
   .container { overflow:hidden; }
   .panel-right {
     display:grid;
-    grid-template-columns:minmax(0, 1fr) clamp(280px, 22vw, 360px);
+    grid-template-columns:minmax(0, 1fr) clamp(290px, 21vw, 360px);
     align-items:stretch;
     min-height:0;
     height:100%;
@@ -315,18 +323,20 @@ input[type="number"], input[type="text"], select{width:100%;padding:8px 12px;bor
   .panel-item-options-wrap{display:none;position:fixed;z-index:600;width:224px;filter:drop-shadow(0 4px 20px rgba(15,23,42,0.18))}
   .panel-item-options-wrap.visible{display:block}
   @media(min-width: 1101px) {
-  .panel-left{min-height:0;overflow:hidden}
+  .panel-left{display:flex;flex-direction:column;gap:16px;height:100%;min-height:0;overflow:hidden}
   .panel-right{min-height:0}
-  .panel-sheet-management-card{display:flex;flex-direction:column;flex:0 1 auto;min-height:0;overflow:hidden}
+  .panel-sheet-management-card{display:flex;flex-direction:column;flex:0 1 auto;max-height:58%;min-height:0;overflow:hidden}
   .panel-sheet-management-card .card-content{min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-gutter:stable}
-  .panel-item-entry-card{display:flex;flex-direction:column;flex:1 1 240px;min-height:240px}
-  .panel-item-entry-card .card-content{display:flex;flex-direction:column;flex:1 1 auto;min-height:0}
+  .panel-item-entry-card{display:flex;flex-direction:column;flex:1 1 0;min-height:220px;overflow:hidden}
+  .panel-item-entry-card .card-content{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;gap:10px}
+  .panel-left .panel-left-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:0;flex:0 0 auto}
+  .panel-left .panel-left-actions .btn{width:100%;min-width:0;padding:8px 10px;font-size:12.5px}
   }
   @media(min-width: 1200px) {
   .panel-right{min-height:0;height:100%;overflow:hidden}
   .panel-preview-card .card-content{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;overflow:hidden}
   .canvas-container{height:100%;min-height:240px}
-  .draft-table-wrap.panel-item-entry-scroll{flex:1 1 auto;min-height:132px;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-gutter:stable}
+  .draft-table-wrap.panel-item-entry-scroll{flex:1 1 auto;min-height:110px;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-gutter:stable}
   }
   @media(min-width: 1101px) {
   .draft-table-wrap.panel-item-entry-scroll{flex:1 1 auto;min-height:132px;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-gutter:stable}
@@ -486,13 +496,20 @@ input[type="number"], input[type="text"], select{width:100%;padding:8px 12px;bor
 body.printing #printArea { display: block; }
 
 .print-page {
+  position: relative;
+  display: block;
+  break-inside: avoid;
+  background: #fff;
+  color: #0f172a;
+}
+.print-page-inner {
+  width: 100%;
+  height: 100%;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   gap: 2.5mm;
-  break-inside: avoid;
-  background: #fff;
-  color: #0f172a;
+  box-sizing: border-box;
 }
 .print-header {
   display: flex;
@@ -611,8 +628,8 @@ body.printing #printArea { display: block; }
 
   body.printing .print-page {
     box-sizing: border-box;
-    width: calc(297mm - 12mm);
-    height: calc(210mm - 12mm);
+    width: calc(297mm - 14mm);
+    height: calc(210mm - 14mm);
     margin: 0 auto;
     padding: 0;
     overflow: hidden;
@@ -625,6 +642,25 @@ body.printing #printArea { display: block; }
   body.printing .print-page:last-of-type {
     break-after: auto;
     page-break-after: auto;
+  }
+}
+
+/* Android Chrome / mobilny dialog druku często ignoruje @page landscape i zostaje w pionie —
+   obracamy zawartość strony o 90°, aby płyta i stopka wypełniały całą kartkę A4 poziomo. */
+@media print and (orientation: portrait) {
+  body.printing .print-page {
+    width: 194mm;
+    height: 280mm;
+  }
+
+  body.printing .print-page-inner {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 280mm;
+    height: 194mm;
+    transform: translate(-50%, -50%) rotate(90deg);
+    transform-origin: center center;
   }
 }
 
@@ -835,15 +871,23 @@ body.printing #printArea { display: block; }
 
 .pro-inline-options{
   display:grid;
-  grid-template-columns:1.2fr 1fr auto;
-  gap:8px;
+  grid-template-columns:minmax(0,1fr) minmax(0,1fr);
+  gap:10px;
   margin-top:8px;
+  margin-bottom:10px;
   align-items:end;
 }
+.pro-trim-toggle-wrap{
+  grid-column:1 / -1;
+}
+.pro-trim-spacer-label{
+  display:none;
+}
 .pro-trim-toggle-btn{
+  width:100%;
   height:34px;
-  padding:0 10px;
-  font-size:11px;
+  padding:0 12px;
+  font-size:12px;
   white-space:nowrap;
 }
 .pro-trim-panel{
