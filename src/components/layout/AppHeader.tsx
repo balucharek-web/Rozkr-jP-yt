@@ -38,12 +38,22 @@ export function AppHeader({
           <div className="header-logo" aria-hidden="true">
             <svg className="header-logo-mark" viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">
               <rect x="0" y="0" width="40" height="40" rx="9" fill="#ffffff" />
-              <rect x="4.5" y="6" width="16.5" height="11.5" rx="2.5" fill="#eab676" />
-              <rect x="23" y="6" width="12.5" height="11.5" rx="2.5" fill="#6fb61c" />
-              <line x1="2.5" y1="20" x2="37.5" y2="20" stroke="#475569" strokeWidth="1.6" strokeDasharray="3 2" strokeLinecap="round" />
-              <rect x="4.5" y="22.5" width="9.5" height="11.5" rx="2.5" fill="#d89d56" />
-              <rect x="16" y="22.5" width="11.5" height="11.5" rx="2.5" fill="#334155" />
-              <rect x="29.5" y="22.5" width="6" height="11.5" rx="2" fill="#fde68a" stroke="#d97706" strokeWidth="1.2" strokeDasharray="2.2 1.6" />
+              {/* Board cut panels in app-native palette */}
+              <rect x="10.5" y="5.5" width="14" height="9.5" rx="2" fill="#ede9fe" stroke="#8b5cf6" strokeWidth="1" strokeOpacity="0.6" />
+              <rect x="26" y="5.5" width="8.5" height="9.5" rx="2" fill="#6fb61c" />
+              <rect x="10.5" y="16.5" width="12" height="8" rx="2" fill="#e0f2fe" stroke="#0284c7" strokeWidth="1" strokeOpacity="0.55" />
+              <rect x="24" y="16.5" width="10.5" height="8" rx="2" fill="#f1f5f9" stroke="#64748b" strokeWidth="1" strokeDasharray="2.4 1.8" strokeOpacity="0.7" />
+              {/* Carpenter's square (kątownik) */}
+              <path d="M 5.5 7.5 L 9.5 7.5 L 9.5 25.5 L 24 25.5 L 24 29.5 L 5.5 29.5 Z" fill="#1e293b" />
+              <circle cx="7.5" cy="27.5" r="0.9" fill="#e2e8f0" />
+              {/* Measuring tape (miara) */}
+              <rect x="9" y="31.5" width="19" height="4" rx="1" fill="#f1f5f9" stroke="#475569" strokeWidth="0.9" />
+              <line x1="13" y1="31.5" x2="13" y2="33.8" stroke="#334155" strokeWidth="0.9" />
+              <line x1="17" y1="31.5" x2="17" y2="33.2" stroke="#334155" strokeWidth="0.8" />
+              <line x1="21" y1="31.5" x2="21" y2="33.8" stroke="#334155" strokeWidth="0.9" />
+              <line x1="25" y1="31.5" x2="25" y2="33.2" stroke="#334155" strokeWidth="0.8" />
+              <rect x="27" y="27" width="8" height="8.5" rx="2.4" fill="#1e293b" />
+              <circle cx="31" cy="31.2" r="2" fill="#78be20" />
             </svg>
             <span className="header-logo-wordmark">Rozkrój Płyt</span>
           </div>
