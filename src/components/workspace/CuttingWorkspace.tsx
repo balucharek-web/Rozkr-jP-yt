@@ -1,17 +1,15 @@
 import { memo, useEffect, useRef } from 'react';
 import { callEngineFn } from '../../engine/optimizerBridge';
 import { attachSvgTouchBridge } from '../../engine/touchBridge';
-import type { OptimizationTarget, TrimPerEdge } from '../../types/cutlist';
+import type { OptimizationTarget } from '../../types/cutlist';
 import { EngineExtras } from './EngineExtras';
 
 export interface CuttingWorkspaceProps {
   optimizationTarget: OptimizationTarget | string;
   edgeThicknessMm: number;
-  trimPerEdge: TrimPerEdge;
   affectedEdgeGroupsCount: number;
   onChangeTarget: (target: OptimizationTarget | string) => void;
   onChangeEdgeThickness: (mm: number) => void;
-  onChangeTrimPerEdge: (trim: TrimPerEdge) => void;
   onExportLabelsPdf: () => void;
 }
 
@@ -214,11 +212,9 @@ const SummaryEngineReadoutsStatic = memo(
 export function CuttingWorkspace({
   optimizationTarget,
   edgeThicknessMm,
-  trimPerEdge,
   affectedEdgeGroupsCount,
   onChangeTarget,
   onChangeEdgeThickness,
-  onChangeTrimPerEdge,
   onExportLabelsPdf,
 }: CuttingWorkspaceProps) {
   const mainSvgRef = useRef<SVGSVGElement | null>(null);
@@ -263,11 +259,9 @@ export function CuttingWorkspace({
             <EngineExtras
               optimizationTarget={optimizationTarget}
               edgeThicknessMm={edgeThicknessMm}
-              trimPerEdge={trimPerEdge}
               affectedEdgeGroupsCount={affectedEdgeGroupsCount}
               onChangeTarget={onChangeTarget}
               onChangeEdgeThickness={onChangeEdgeThickness}
-              onChangeTrimPerEdge={onChangeTrimPerEdge}
             />
 
             <div className="draft-table-wrap">

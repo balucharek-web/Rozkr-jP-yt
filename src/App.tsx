@@ -146,11 +146,9 @@ export function App() {
       <CuttingWorkspace
         optimizationTarget={projects.optimizationTarget}
         edgeThicknessMm={projects.edgeThicknessMm}
-        trimPerEdge={projects.trimPerEdge}
         affectedEdgeGroupsCount={projects.affectedEdgeGroupsCount}
         onChangeTarget={projects.setOptimizationTarget}
         onChangeEdgeThickness={projects.setEdgeThickness}
-        onChangeTrimPerEdge={projects.setTrimPerEdge}
         onExportLabelsPdf={handleExportLabelsPdf}
       />
 

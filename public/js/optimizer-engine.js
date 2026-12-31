@@ -949,10 +949,12 @@ function getCutStepHighlightRects(sheet, stepIndex) {
   return segments.map(seg => {
     let before = 0;
     let after = maxAcross;
-    for (let i = 0; i < steps.length; i++) {
-      if (i === resolvedIndex) continue;
+    // Uwzględniaj tylko cięcia wykonane WCZEŚNIEJ (i nie z późniejszego etapu),
+    // żeby podświetlenie np. S1 pokazywało cały odcinany pas zamiast zatrzymywać się na późniejszych cięciach S3.
+    for (let i = 0; i < resolvedIndex; i++) {
       const other = steps[i];
       if (!other || other.direction !== step.direction) continue;
+      if (Number.isFinite(step.stage) && Number.isFinite(other.stage) && other.stage > step.stage) continue;
       const otherPos = Math.max(0, Math.min(maxAcross, Number(other.position) || 0));
       if (!Number.isFinite(otherPos) || Math.abs(otherPos - pos) <= 0.5) continue;
       const overlaps = getCutStepSegments(other, sheet).some(otherSeg => cutStepRangesOverlap(seg.startMm, seg.endMm, otherSeg.startMm, otherSeg.endMm));
