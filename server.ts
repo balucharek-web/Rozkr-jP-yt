@@ -206,10 +206,19 @@ async function bootstrap() {
               enforce: 'post',
               transform(code, id) {
                 if (id.replace(/\\/g, '/').includes('/vite/dist/client/client.mjs')) {
-                  return code.replace(
-                    'transport.connect(createHMRHandler(handleMessage));',
-                    '/* HMR disabled: skip WebSocket connect */',
-                  );
+                  return code
+                    .replace(
+                      '}, transport, async function importUpdatedModule(',
+                      '}, { async connect() {}, async disconnect() {}, send() { return Promise.resolve(); } }, async function importUpdatedModule(',
+                    )
+                    .replace(
+                      'transport.connect(createHMRHandler(handleMessage));',
+                      '/* HMR disabled: skip WebSocket connect */',
+                    )
+                    .replace(
+                      'setupForwardConsoleHandler(transport, forwardConsole);',
+                      '/* HMR disabled: skip forwardConsole */',
+                    );
                 }
               },
             },

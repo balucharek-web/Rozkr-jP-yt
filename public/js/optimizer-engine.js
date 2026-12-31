@@ -4459,33 +4459,39 @@ function rebuildCutPlanFromLayout(sheet, options = {}) {
     return null;
   }
 
+  const syncSheetWastesFromPlan = (planToSync) => {
+    // Synchronizuj prostokąty odpadów z faktycznym drzewem cięć gilotynowych (1:1 z liniami na rysunku)
+    if (planToSync && Array.isArray(planToSync.wasteRects) && planToSync.mode === 'layout-slicing') {
+      const usableWidthThreshold = sheet.sheetW > 1500 ? 600 : sheet.sheetW * 0.3;
+      const hasExplicitUsableThreshold = (typeof autoWorkshopThresholds !== 'undefined' && autoWorkshopThresholds)
+        || (Math.max(0, parseFloat(typeof usableWasteMinW !== 'undefined' ? usableWasteMinW : 0) || 0) > 0)
+        || (Math.max(0, parseFloat(typeof usableWasteMinH !== 'undefined' ? usableWasteMinH : 0) || 0) > 0);
+      sheet.wastes = planToSync.wasteRects
+        .filter(wr => wr && wr.w > 5 && wr.h > 5)
+        .map(wr => {
+          const isBottomWaste = (wr.y + wr.h) >= sheet.sheetH - 1;
+          const usable = hasExplicitUsableThreshold
+            ? isUsableWasteDims(wr.w, wr.h)
+            : ((!isBottomWaste && wr.w >= usableWidthThreshold && wr.h >= 20) || (Math.min(wr.w, wr.h) >= 150 && wr.w * wr.h >= 60000));
+          return { x: wr.x, y: wr.y, w: wr.w, h: wr.h, type: usable ? 'usable' : 'scrap' };
+        });
+    }
+  };
+
   // Sprawdź cache — jeśli układ formatek był już wcześniej obliczony,
   // przywróć zapisany plan (w tym oryginalny strict-2stage po powrocie do pozycji)
+  // i ZAWSZE odśwież sheet.wastes z cached.wasteRects, żeby odpady zgadzały się 1:1 z liniami cięcia.
   const cached = getCutPlanFromCache(sheet);
   if (cached && Array.isArray(cached.steps) && cached.steps.length > 0) {
     sheet.cutPlan = cached;
+    syncSheetWastesFromPlan(cached);
     sheet.cutMetrics = buildCutPlanMetrics(cached);
     return;
   }
 
   const plan = tryBuildSlicingCutPlanFromRects(sheet);
   sheet.cutPlan = plan || buildEdgeCutPlanFromRects(sheet);
-  // Synchronizuj prostokąty odpadów z faktycznym drzewem cięć gilotynowych (1:1 z liniami na rysunku)
-  if (plan && Array.isArray(plan.wasteRects) && plan.wasteRects.length >= 0 && sheet.cutPlan.mode === 'layout-slicing') {
-    const usableWidthThreshold = sheet.sheetW > 1500 ? 600 : sheet.sheetW * 0.3;
-    const hasExplicitUsableThreshold = (typeof autoWorkshopThresholds !== 'undefined' && autoWorkshopThresholds)
-      || (Math.max(0, parseFloat(typeof usableWasteMinW !== 'undefined' ? usableWasteMinW : 0) || 0) > 0)
-      || (Math.max(0, parseFloat(typeof usableWasteMinH !== 'undefined' ? usableWasteMinH : 0) || 0) > 0);
-    sheet.wastes = plan.wasteRects
-      .filter(wr => wr && wr.w > 5 && wr.h > 5)
-      .map(wr => {
-        const isBottomWaste = (wr.y + wr.h) >= sheet.sheetH - 1;
-        const usable = hasExplicitUsableThreshold
-          ? isUsableWasteDims(wr.w, wr.h)
-          : ((!isBottomWaste && wr.w >= usableWidthThreshold && wr.h >= 20) || (Math.min(wr.w, wr.h) >= 150 && wr.w * wr.h >= 60000));
-        return { x: wr.x, y: wr.y, w: wr.w, h: wr.h, type: usable ? 'usable' : 'scrap' };
-      });
-  }
+  syncSheetWastesFromPlan(sheet.cutPlan);
   sheet.cutMetrics = buildCutPlanMetrics(sheet.cutPlan);
   // Zapisz nowo zbudowany plan do cache
   storeCutPlanInCache(sheet, sheet.cutPlan);
@@ -4958,7 +4964,7 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
       hasCrossTrailingWaste ? wasteUtilityScore(crossTrailingGapU, cutLenPerpU) : 0
     );
 
-    if ((hasCrossLeadingWaste || hasCrossTrailingWaste) && crossMaxWasteScore > chosenMaxWasteScore + 1e-6) {
+    if ((allowRootOuterPeel || stage > 1) && (hasCrossLeadingWaste || hasCrossTrailingWaste) && crossMaxWasteScore > chosenMaxWasteScore + 1e-6) {
       const peelLeading = hasCrossLeadingWaste && (!hasCrossTrailingWaste || crossLeadingGapU <= crossTrailingGapU);
       const side = chosenDir === 'vertical'
         ? (peelLeading ? 'top' : 'bottom')

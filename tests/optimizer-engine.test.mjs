@@ -503,3 +503,48 @@ test('cutlistGuillotinePack liczy metryki cięcia dla production i ma poprawiony
   assert.match(ENGINE_SOURCE, /totalCutSteps:\s*sheets\.reduce\(\(sum, s\) => sum \+ \(s\.cutMetrics \? \(s\.cutMetrics\.steps \|\| 0\) : 0\), 0\)/);
   assert.match(ENGINE_SOURCE, /'waste':\s+min skipped -> min scrapArea -> max usedArea -> max largestRemnant/);
 });
+
+test('regresja ze zrzutu ekranu (2440x1220): pionowe cięcie 91 mm nie przecina dużych resztek 346x400 i 381x260', () => {
+  const { tryBuildSlicingCutPlanFromRects } = loadEngineSandbox();
+  // Układ po lewej krawędzi (przed ewentualnym odbiciem):
+  // Pas 1 (y=0..460): 11x Półka 19 (190x460) + 2x Bok 79 (110x440) -> 94 mm luzu po prawej
+  // Pas 2 (y=463..903): 3x Bok 79 (110x440) + 5x Drzwi 47 (210x420) + Plecy 42 (690x400) -> 346 mm luzu po prawej
+  // Pas 3 (y=906..1216): 3x Wypełnienie 49 (530x310) + Plecy 64 (460x260) -> 381 mm luzu po prawej
+  const rects = [];
+  let x = 0;
+  for (let i = 0; i < 11; i++) { rects.push({ id: `p${i}`, x, y: 0, w: 190, h: 460 }); x += 193; }
+  for (let i = 0; i < 2; i++) { rects.push({ id: `bt${i}`, x, y: 0, w: 110, h: 440 }); x += 113; }
+
+  x = 0;
+  for (let i = 0; i < 3; i++) { rects.push({ id: `bm${i}`, x, y: 463, w: 110, h: 440 }); x += 113; }
+  for (let i = 0; i < 5; i++) { rects.push({ id: `dr${i}`, x, y: 463, w: 210, h: 420 }); x += 213; }
+  rects.push({ id: 'pl42', x, y: 463, w: 690, h: 400 });
+
+  x = 0;
+  for (let i = 0; i < 3; i++) { rects.push({ id: `wy${i}`, x, y: 906, w: 530, h: 310 }); x += 533; }
+  rects.push({ id: 'pl64', x, y: 906, w: 460, h: 260 });
+
+  const sheet = { sheetW: 2440, sheetH: 1220, kerfMm: 3, trimMm: 0, rects };
+  const plan = tryBuildSlicingCutPlanFromRects(sheet);
+  assert.ok(plan && Array.isArray(plan.steps) && plan.steps.length > 0);
+
+  // Żadne pionowe cięcie S1 nie może lecieć przez całą wysokość płyty przy x≈2346 (ani po odbiciu przy x≈91)
+  const fullHeightSidePeel = plan.steps.some(
+    (s) => s.stage === 1 && s.direction === 'vertical' && (s.endMm - s.startMm) >= 1219,
+  );
+  assert.equal(fullHeightSidePeel, false, 'Pionowe cięcie S1 nie może przecinać dużych resztek 346x400 i 381x260');
+
+  // Duże resztki ~346x400 i ~381x260 muszą pozostać w całości w plan.wasteRects
+  assert.ok(
+    plan.wasteRects.some((w) => w.w >= 340 && w.w <= 350 && w.h >= 398),
+    `Brak całej resztki ~346x400 w wasteRects: ${JSON.stringify(plan.wasteRects)}`,
+  );
+  assert.ok(
+    plan.wasteRects.some((w) => w.w >= 375 && w.w <= 385 && w.h >= 258),
+    `Brak całej resztki ~381x260 w wasteRects: ${JSON.stringify(plan.wasteRects)}`,
+  );
+
+  // Cache hit w rebuildCutPlanFromLayout musi zawsze synchronizować sheet.wastes
+  assert.match(ENGINE_SOURCE, /syncSheetWastesFromPlan\(cached\);/);
+});
+
