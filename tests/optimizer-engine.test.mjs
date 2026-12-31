@@ -788,3 +788,118 @@ test('regresja Płyta 5 (2440x1220, Blat 80 1240x450): normalizeSheetOrientation
     expectedWastes,
   );
 });
+
+test('regresja ze zrzutu ekranu (83x409): computeStrict2StageWastes dzieli odpad na 4× 83x100 zgodnie z cięciami S2/S3', () => {
+  const ctx = loadEngineSandbox({
+    clamp0Dim: (v) => Math.max(0, Number(v) || 0),
+    subtractRectFromFree: () => [],
+  });
+  vm.runInContext(extractFunction(ENGINE_SOURCE, 'computeStrict2StageWastes'), ctx);
+
+  // Kolumna pionowa o szerokości 436 mm (Listwa 17 u dołu + 4x Poziom 1 350x100 na górze po prawej)
+  const strictV = {
+    firstStage: 'vertical',
+    strips: [
+      {
+        start: 0,
+        size: 436,
+        subStrips: [
+          { start: 0, size: 100, rects: [{ id: 'p1', x: 86, y: 0, w: 350, h: 100 }] },
+          { start: 103, size: 100, rects: [{ id: 'p2', x: 86, y: 103, w: 350, h: 100 }] },
+          { start: 206, size: 100, rects: [{ id: 'p3', x: 86, y: 206, w: 350, h: 100 }] },
+          { start: 309, size: 100, rects: [{ id: 'p4', x: 86, y: 309, w: 350, h: 100 }] },
+          { start: 412, size: 310, rects: [{ id: 'l17', x: 0, y: 412, w: 430, h: 310 }] },
+        ],
+      },
+    ],
+  };
+
+  const wastesV = ctx.computeStrict2StageWastes(strictV, 0, 0, 436, 722, 436, 722, 3, 0);
+  const strip83 = wastesV.filter((w) => w.w === 83);
+  assert.equal(strip83.length, 4, `Oczekiwano 4 osobnych odpadów 83x100, otrzymano: ${JSON.stringify(wastesV)}`);
+  for (const w of strip83) {
+    assert.equal(w.h, 100, `Odpad nie może być scalony przez cięcia S2: ${JSON.stringify(w)}`);
+  }
+  assert.equal(
+    wastesV.some((w) => w.w === 83 && w.h === 409),
+    false,
+    'Nie wolno scalać odpadu 83x409 przez poziome linie cięcia S2',
+  );
+
+  // Wariant poziomy: 2 subStripy obok siebie z odpadem 50 mm na górze każdego subStripa nie mogą się scalić
+  const strictH = {
+    firstStage: 'horizontal',
+    strips: [
+      {
+        start: 0,
+        size: 300,
+        subStrips: [
+          { start: 0, size: 200, rects: [{ id: 'h1', x: 0, y: 53, w: 200, h: 247 }] },
+          { start: 203, size: 200, rects: [{ id: 'h2', x: 203, y: 53, w: 200, h: 247 }] },
+        ],
+      },
+    ],
+  };
+  const wastesH = ctx.computeStrict2StageWastes(strictH, 0, 0, 403, 300, 403, 300, 3, 0);
+  const top50 = wastesH.filter((w) => w.h === 50);
+  assert.equal(top50.length, 2, `Oczekiwano 2 osobnych odpadów 200x50, otrzymano: ${JSON.stringify(wastesH)}`);
+  assert.equal(top50[0].w, 200);
+  assert.equal(top50[1].w, 200);
+});
+
+test('cache i przeklasyfikowanie po flipY: calculate() czyści cutPlanCache, klucz rozróżnia tryb i kierunek, a flipY przelicza usable/scrap', () => {
+  // calculate() musi czyścić cutPlanCache
+  assert.match(ENGINE_SOURCE, /resetSolverOrderVariantsCache\(\);\s*clearCutPlanCache\(\);/);
+  // calculateWastes musi respektować strict-2stage niezależnie od flagi globalnej panelSawStrict2Stage
+  assert.match(ENGINE_SOURCE, /if \(sheet && sheet\.cutPlan && sheet\.cutPlan\.mode === 'strict-2stage' && Array\.isArray\(sheet\.cutPlan\.steps\)\)/);
+
+  // Klucz cache rozróżnia tryb (mode) oraz kierunek pierwszego cięcia (firstCutDirection)
+  let currentFirstCut = 'horizontal';
+  const ctx = loadEngineSandbox({
+    getFirstCutDirection: () => currentFirstCut,
+    getCutAlgorithmMode: () => 'guillotine',
+  });
+  vm.runInContext(extractFunction(ENGINE_SOURCE, 'buildCutPlanCacheKey'), ctx);
+  const baseSheet = {
+    sheetW: 2440, sheetH: 1220, trimMm: 0, kerfMm: 3,
+    rects: [{ x: 0, y: 0, w: 500, h: 400, rotated: false }],
+  };
+  const keyH = ctx.buildCutPlanCacheKey({ ...baseSheet, cutPlan: { mode: 'layout-slicing' } });
+  const keyStrict = ctx.buildCutPlanCacheKey({ ...baseSheet, cutPlan: { mode: 'strict-2stage' } });
+  assert.notEqual(keyH, keyStrict);
+  currentFirstCut = 'vertical';
+  const keyV = ctx.buildCutPlanCacheKey({ ...baseSheet, cutPlan: { mode: 'layout-slicing' } });
+  assert.notEqual(keyH, keyV);
+
+  // flipY przelicza klasyfikację usable/scrap dla odpadu przeniesionego z dołu na górę
+  const flipCtx = loadEngineSandbox({
+    autoWorkshopThresholds: false,
+    usableWasteMinW: 0,
+    usableWasteMinH: 0,
+    isUsableWasteDims: () => false,
+  });
+  vm.runInContext(extractFunction(ENGINE_SOURCE, 'normalizeSheetOrientationForBaseEdge'), flipCtx);
+  const sheet = {
+    sheetW: 2000,
+    sheetH: 1000,
+    kerfMm: 3,
+    trimMm: 0,
+    rects: [{ id: 'r1', x: 0, y: 0, w: 1200, h: 800 }],
+    wastes: [{ x: 0, y: 803, w: 2000, h: 197, type: 'scrap' }], // na dole -> scrap
+    cutPlan: {
+      mode: 'layout-slicing',
+      steps: [
+        {
+          stage: 1, direction: 'horizontal', cutSide: 'far', isWasteCut: true,
+          position: 800, lengthMm: 2000, startMm: 0, endMm: 2000,
+          panelW: 2000, panelH: 1000, cutSizeMm: 197, remnantSizeMm: 800,
+        },
+      ],
+      wasteRects: [{ x: 0, y: 803, w: 2000, h: 197 }],
+    },
+  };
+  assert.equal(flipCtx.normalizeSheetOrientationForBaseEdge(sheet, 3), true);
+  assert.equal(sheet.wastes[0].y, 0);
+  assert.equal(sheet.wastes[0].type, 'usable', 'Duży pas przeniesiony z dołu na górę powinien mieć typ usable');
+});
+

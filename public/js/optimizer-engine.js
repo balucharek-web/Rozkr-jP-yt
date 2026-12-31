@@ -4569,11 +4569,15 @@ function buildCutPlanCacheKey(sheet) {
     ? Number(sheet.kerfMm)
     : (typeof el === 'function' && el('kerf') && el('kerf').value !== '' ? parseFloat(el('kerf').value) : 0);
   const kerfVal = roundDim(Math.max(0, Number.isFinite(rawKerf) ? rawKerf : 0));
+  const cutModeSig = (sheet.cutPlan && sheet.cutPlan.mode)
+    ? String(sheet.cutPlan.mode)
+    : (typeof getCutAlgorithmMode === 'function' ? String(getCutAlgorithmMode() || '') : '');
+  const firstCutSig = typeof getFirstCutDirection === 'function' ? String(getFirstCutDirection() || '') : '';
   const rectSig = (sheet.rects || [])
     .map(r => roundDim(r.x) + ',' + roundDim(r.y) + ',' + roundDim(r.w) + ',' + roundDim(r.h) + ',' + (r.rotated ? 1 : 0))
     .sort()
     .join('|');
-  return sw + 'x' + sh + '|t' + trimVal + '|k' + kerfVal + '|' + rectSig;
+  return sw + 'x' + sh + '|t' + trimVal + '|k' + kerfVal + '|m' + cutModeSig + '|f' + firstCutSig + '|' + rectSig;
 }
 
 function storeCutPlanInCache(sheet, plan) {
@@ -6330,6 +6334,217 @@ function sortStrict2StageWastesByCutOrder(wastes, strict2Stage, originX, originY
     return 0;
   });
   return sorted;
+}
+
+// Wylicza dokładne prostokąty odpadów strict-2stage ściśle pomiędzy cięciami S1, S2 (subStrips) i S3.
+// Dzięki temu odpady nigdy nie są scalane przez linie rzazu (np. 4× 83×100 nie zamienia się w 1× 83×409).
+function computeStrict2StageWastes(strict2Stage, originX, originY, usableSw, usableSh, sw, sh, kerf, trim = 0) {
+  const wastes = [];
+  const EPS = typeof DIM_EPS === 'number' ? DIM_EPS : 0.05;
+  const k = Math.max(0, Number(kerf) || 0);
+  const pushWaste = (x, y, w, h) => {
+    const rw = roundDim(clamp0Dim(w));
+    const rh = roundDim(clamp0Dim(h));
+    if (rw > EPS && rh > EPS) {
+      wastes.push({ x: roundDim(x), y: roundDim(y), w: rw, h: rh, type: 'scrap' });
+    }
+  };
+
+  const firstStage = strict2Stage && strict2Stage.firstStage;
+  const strips = (strict2Stage && Array.isArray(strict2Stage.strips) ? strict2Stage.strips : [])
+    .slice()
+    .sort((a, b) => ((Number(a && a.start) || 0) - (Number(b && b.start) || 0)) || ((Number(a && a.size) || 0) - (Number(b && b.size) || 0)));
+
+  if (firstStage === 'horizontal') {
+    const endY = originY + usableSh;
+    const endX = originX + usableSw;
+    let cursorY = originY;
+
+    for (const strip of strips) {
+      const sY0 = originY + (Number(strip.start) || 0);
+      const sSize = Math.max(0, Number(strip.size) || 0);
+      const sY1 = Math.min(endY, sY0 + sSize);
+      const topGap = sY0 - cursorY;
+      if (topGap > k + EPS) {
+        pushWaste(originX, cursorY, usableSw, topGap - k);
+      }
+
+      const subStrips = (Array.isArray(strip.subStrips) ? strip.subStrips : [])
+        .slice()
+        .sort((a, b) => ((Number(a && a.start) || 0) - (Number(b && b.start) || 0)) || ((Number(a && a.size) || 0) - (Number(b && b.size) || 0)));
+
+      if (subStrips.length > 0) {
+        let cursorX = originX;
+        for (const sub of subStrips) {
+          const subX0 = originX + (Number(sub.start) || 0);
+          const subSize = Math.max(0, Number(sub.size) || 0);
+          const subX1 = Math.min(endX, subX0 + subSize);
+          const leftGap = subX0 - cursorX;
+          if (leftGap > k + EPS) {
+            pushWaste(cursorX, sY0, leftGap - k, sSize);
+          }
+
+          const subRects = (Array.isArray(sub.rects) ? sub.rects : [])
+            .slice()
+            .sort((a, b) => ((Number(a.y) || 0) - (Number(b.y) || 0)) || ((Number(a.x) || 0) - (Number(b.x) || 0)));
+
+          let rCursorY = sY0;
+          for (const r of subRects) {
+            const rX0 = Number(r.x) || 0;
+            const rY0 = Number(r.y) || 0;
+            const rW = Math.max(0, Number(r.w) || 0);
+            const rH = Math.max(0, Number(r.h) || 0);
+            const rX1 = rX0 + rW;
+            const rY1 = rY0 + rH;
+
+            const rTopGap = rY0 - rCursorY;
+            if (rTopGap > k + EPS) {
+              pushWaste(subX0, rCursorY, subSize, rTopGap - k);
+            }
+            const rLeftGap = rX0 - subX0;
+            if (rLeftGap > k + EPS) {
+              pushWaste(subX0, rY0, rLeftGap - k, rH);
+            }
+            const rRightGap = subX1 - rX1;
+            if (rRightGap > k + EPS) {
+              pushWaste(rX1 + k, rY0, rRightGap - k, rH);
+            }
+            rCursorY = Math.min(sY1, rY1 + (rY1 < sY1 - EPS ? k : 0));
+          }
+          if (sY1 - rCursorY > EPS) {
+            pushWaste(subX0, rCursorY, subSize, sY1 - rCursorY);
+          }
+
+          cursorX = Math.min(endX, subX1 + (subX1 < endX - EPS ? k : 0));
+        }
+        if (endX - cursorX > EPS) {
+          pushWaste(cursorX, sY0, endX - cursorX, sSize);
+        }
+      } else {
+        let freeRects = [{ x: originX, y: sY0, w: usableSw, h: sSize }];
+        for (const r of (strip.rects || [])) {
+          const needsKerfLeft = (r.x > originX + 0.1);
+          const needsKerfTop = (r.y > sY0 + 0.1);
+          const needsKerfRight = (r.x + r.w < endX - 0.1);
+          const needsKerfBottom = (r.y + r.h < sY1 - 0.1);
+          const occX = Math.max(originX, r.x - (needsKerfLeft ? Math.min(k, r.x - originX) : 0));
+          const occY = Math.max(sY0, r.y - (needsKerfTop ? Math.min(k, r.y - sY0) : 0));
+          const occRight = Math.min(endX, r.x + r.w + (needsKerfRight ? k : 0));
+          const occBottom = Math.min(sY1, r.y + r.h + (needsKerfBottom ? k : 0));
+          const occ = { x: occX, y: occY, w: clamp0Dim(occRight - occX), h: clamp0Dim(occBottom - occY) };
+          const next = [];
+          for (const fr of freeRects) next.push(...subtractRectFromFree(fr, occ, k));
+          freeRects = next;
+        }
+        for (const fr of freeRects) pushWaste(fr.x, fr.y, fr.w, fr.h);
+      }
+
+      cursorY = Math.min(endY, sY1 + (sY1 < endY - EPS ? k : 0));
+    }
+
+    if (endY - cursorY > EPS) {
+      pushWaste(originX, cursorY, usableSw, endY - cursorY);
+    }
+  } else if (firstStage === 'vertical') {
+    const endX = originX + usableSw;
+    const endY = originY + usableSh;
+    let cursorX = originX;
+
+    for (const strip of strips) {
+      const sX0 = originX + (Number(strip.start) || 0);
+      const sSize = Math.max(0, Number(strip.size) || 0);
+      const sX1 = Math.min(endX, sX0 + sSize);
+      const leftGap = sX0 - cursorX;
+      if (leftGap > k + EPS) {
+        pushWaste(cursorX, originY, leftGap - k, usableSh);
+      }
+
+      const subStrips = (Array.isArray(strip.subStrips) ? strip.subStrips : [])
+        .slice()
+        .sort((a, b) => ((Number(a && a.start) || 0) - (Number(b && b.start) || 0)) || ((Number(a && a.size) || 0) - (Number(b && b.size) || 0)));
+
+      if (subStrips.length > 0) {
+        let cursorY = originY;
+        for (const sub of subStrips) {
+          const subY0 = originY + (Number(sub.start) || 0);
+          const subSize = Math.max(0, Number(sub.size) || 0);
+          const subY1 = Math.min(endY, subY0 + subSize);
+          const topGap = subY0 - cursorY;
+          if (topGap > k + EPS) {
+            pushWaste(sX0, cursorY, sSize, topGap - k);
+          }
+
+          const subRects = (Array.isArray(sub.rects) ? sub.rects : [])
+            .slice()
+            .sort((a, b) => ((Number(a.x) || 0) - (Number(b.x) || 0)) || ((Number(a.y) || 0) - (Number(b.y) || 0)));
+
+          let rCursorX = sX0;
+          for (const r of subRects) {
+            const rX0 = Number(r.x) || 0;
+            const rY0 = Number(r.y) || 0;
+            const rW = Math.max(0, Number(r.w) || 0);
+            const rH = Math.max(0, Number(r.h) || 0);
+            const rX1 = rX0 + rW;
+            const rY1 = rY0 + rH;
+
+            const rLeftGap = rX0 - rCursorX;
+            if (rLeftGap > k + EPS) {
+              pushWaste(rCursorX, subY0, rLeftGap - k, subSize);
+            }
+            const rTopGap = rY0 - subY0;
+            if (rTopGap > k + EPS) {
+              pushWaste(rX0, subY0, rW, rTopGap - k);
+            }
+            const rBottomGap = subY1 - rY1;
+            if (rBottomGap > k + EPS) {
+              pushWaste(rX0, rY1 + k, rW, rBottomGap - k);
+            }
+            rCursorX = Math.min(sX1, rX1 + (rX1 < sX1 - EPS ? k : 0));
+          }
+          if (sX1 - rCursorX > EPS) {
+            pushWaste(rCursorX, subY0, sX1 - rCursorX, subSize);
+          }
+
+          cursorY = Math.min(endY, subY1 + (subY1 < endY - EPS ? k : 0));
+        }
+        if (endY - cursorY > EPS) {
+          pushWaste(sX0, cursorY, sSize, endY - cursorY);
+        }
+      } else {
+        let freeRects = [{ x: sX0, y: originY, w: sSize, h: usableSh }];
+        for (const r of (strip.rects || [])) {
+          const needsKerfLeft = (r.x > sX0 + 0.1);
+          const needsKerfTop = (r.y > originY + 0.1);
+          const needsKerfRight = (r.x + r.w < sX1 - 0.1);
+          const needsKerfBottom = (r.y + r.h < endY - 0.1);
+          const occX = Math.max(sX0, r.x - (needsKerfLeft ? Math.min(k, r.x - sX0) : 0));
+          const occY = Math.max(originY, r.y - (needsKerfTop ? Math.min(k, r.y - originY) : 0));
+          const occRight = Math.min(sX1, r.x + r.w + (needsKerfRight ? k : 0));
+          const occBottom = Math.min(endY, r.y + r.h + (needsKerfBottom ? k : 0));
+          const occ = { x: occX, y: occY, w: clamp0Dim(occRight - occX), h: clamp0Dim(occBottom - occY) };
+          const next = [];
+          for (const fr of freeRects) next.push(...subtractRectFromFree(fr, occ, k));
+          freeRects = next;
+        }
+        for (const fr of freeRects) pushWaste(fr.x, fr.y, fr.w, fr.h);
+      }
+
+      cursorX = Math.min(endX, sX1 + (sX1 < endX - EPS ? k : 0));
+    }
+
+    if (endX - cursorX > EPS) {
+      pushWaste(cursorX, originY, endX - cursorX, usableSh);
+    }
+  }
+
+  if (trim > EPS) {
+    pushWaste(0, 0, sw, originY);
+    pushWaste(0, sh - originY, sw, originY);
+    pushWaste(0, originY, originX, sh - 2 * originY);
+    pushWaste(sw - originX, originY, originX, sh - 2 * originY);
+  }
+
+  return wastes;
 }
 
 function normalizeSolverFamily(family) {
@@ -9574,91 +9789,18 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
     // Zapisz plan strict-2stage do cache — umożliwia odtworzenie po powrocie do pozycji
     storeCutPlanInCache(sheet, cutPlan);
 
-    // Waste rectangles from strict 2-stage structure (no "usable" classification)
-    const wastes = [];
-
-    if (firstStage === 'horizontal') {
-      const topEdge = strips.reduce((min, s) => Math.min(min, originY + s.start), originY + usableSh);
-      const topH = clamp0Dim(topEdge - originY - ((topEdge - originY > kerf + EPS) ? kerf : 0));
-      if (topH > EPS) {
-        wastes.push({ x: roundDim(originX), y: roundDim(originY), w: roundDim(usableSw), h: roundDim(topH), type: 'scrap' });
-      }
-
-      for (const strip of strips) {
-        const stripStartY = originY + strip.start;
-        const stripEndY = stripStartY + strip.size;
-        let freeRects = [{ x: originX, y: stripStartY, w: usableSw, h: strip.size }];
-
-        for (const r of strip.rects || []) {
-          const needsKerfLeft = (r.x > originX + 0.1);
-          const needsKerfTop = (r.y > stripStartY + 0.1);
-          const needsKerfRight = (r.x + r.w < originX + usableSw - 0.1);
-          const needsKerfBottom = (r.y + r.h < stripEndY - 0.1);
-          const occX = Math.max(originX, r.x - (needsKerfLeft ? Math.min(kerf, r.x - originX) : 0));
-          const occY = Math.max(stripStartY, r.y - (needsKerfTop ? Math.min(kerf, r.y - stripStartY) : 0));
-          const occRight = Math.min(originX + usableSw, r.x + r.w + (needsKerfRight ? kerf : 0));
-          const occBottom = Math.min(stripEndY, r.y + r.h + (needsKerfBottom ? kerf : 0));
-          const occ = { x: occX, y: occY, w: clamp0Dim(occRight - occX), h: clamp0Dim(occBottom - occY) };
-
-          const next = [];
-          for (const fr of freeRects) next.push(...subtractRectFromFree(fr, occ, kerf));
-          freeRects = next;
-        }
-
-        freeRects = mergeAdjacentFreeRects(freeRects, kerf, strip.rects || []);
-        for (const fr of freeRects) wastes.push({ x: roundDim(fr.x), y: roundDim(fr.y), w: roundDim(fr.w), h: roundDim(fr.h), type: 'scrap' });
-      }
-
-      const bottomEdge = strips.reduce((max, s) => Math.max(max, originY + s.start + s.size), originY);
-      const bottomH = clamp0Dim((originY + usableSh) - bottomEdge);
-      if (bottomH > EPS) {
-        wastes.push({ x: roundDim(originX), y: roundDim(bottomEdge), w: roundDim(usableSw), h: roundDim(bottomH), type: 'scrap' });
-      }
-    } else {
-      const leftEdge = strips.reduce((min, s) => Math.min(min, originX + s.start), originX + usableSw);
-      const leftW = clamp0Dim(leftEdge - originX - ((leftEdge - originX > kerf + EPS) ? kerf : 0));
-      if (leftW > EPS) {
-        wastes.push({ x: roundDim(originX), y: roundDim(originY), w: roundDim(leftW), h: roundDim(usableSh), type: 'scrap' });
-      }
-
-      for (const strip of strips) {
-        const stripStartX = originX + strip.start;
-        const stripEndX = stripStartX + strip.size;
-        let freeRects = [{ x: stripStartX, y: originY, w: strip.size, h: usableSh }];
-
-        for (const r of strip.rects || []) {
-          const needsKerfLeft = (r.x > stripStartX + 0.1);
-          const needsKerfTop = (r.y > originY + 0.1);
-          const needsKerfRight = (r.x + r.w < stripEndX - 0.1);
-          const needsKerfBottom = (r.y + r.h < originY + usableSh - 0.1);
-          const occX = Math.max(stripStartX, r.x - (needsKerfLeft ? Math.min(kerf, r.x - stripStartX) : 0));
-          const occY = Math.max(originY, r.y - (needsKerfTop ? Math.min(kerf, r.y - originY) : 0));
-          const occRight = Math.min(stripEndX, r.x + r.w + (needsKerfRight ? kerf : 0));
-          const occBottom = Math.min(originY + usableSh, r.y + r.h + (needsKerfBottom ? kerf : 0));
-          const occ = { x: occX, y: occY, w: clamp0Dim(occRight - occX), h: clamp0Dim(occBottom - occY) };
-
-          const next = [];
-          for (const fr of freeRects) next.push(...subtractRectFromFree(fr, occ, kerf));
-          freeRects = next;
-        }
-
-        freeRects = mergeAdjacentFreeRects(freeRects, kerf, strip.rects || []);
-        for (const fr of freeRects) wastes.push({ x: roundDim(fr.x), y: roundDim(fr.y), w: roundDim(fr.w), h: roundDim(fr.h), type: 'scrap' });
-      }
-
-      const rightEdge = strips.reduce((max, s) => Math.max(max, originX + s.start + s.size), originX);
-      const rightW = clamp0Dim((originX + usableSw) - rightEdge);
-      if (rightW > EPS) {
-        wastes.push({ x: roundDim(rightEdge), y: roundDim(originY), w: roundDim(rightW), h: roundDim(usableSh), type: 'scrap' });
-      }
-    }
-
-    if (trim > EPS) {
-      wastes.push({ x: 0, y: 0, w: roundDim(sw), h: roundDim(originY), type: 'scrap' });
-      wastes.push({ x: 0, y: roundDim(sh - originY), w: roundDim(sw), h: roundDim(originY), type: 'scrap' });
-      wastes.push({ x: 0, y: roundDim(originY), w: roundDim(originX), h: roundDim(sh - 2 * originY), type: 'scrap' });
-      wastes.push({ x: roundDim(sw - originX), y: roundDim(originY), w: roundDim(originX), h: roundDim(sh - 2 * originY), type: 'scrap' });
-    }
+    // Odpady wyliczane ściśle z podziału strict 2-stage (S1/S2 subStrips/S3) bez scalania przez linie rzazu
+    const wastes = computeStrict2StageWastes(
+      sheet.strict2Stage,
+      originX,
+      originY,
+      usableSw,
+      usableSh,
+      sw,
+      sh,
+      kerf,
+      trim
+    );
 
     for (const w of wastes) {
       if (w && typeof w.w === 'number' && typeof w.h === 'number') {
@@ -11476,9 +11618,9 @@ function optimizedMultiStrategy(itemsToPlace, sw, sh, kerf) {
 }
 
 function calculateWastes(sheet, kerf = 0) {
-  if (panelSawStrict2Stage && sheet && sheet.cutPlan && sheet.cutPlan.mode === 'strict-2stage' && Array.isArray(sheet.cutPlan.steps)) {
-    // W trybie strict 2-stage odpady są wyliczane z symulacji cięć w solverze.
-    // Nie nadpisuj ich geometrią freeRects, bo to nie odzwierciedla realnego rozkroju na pile.
+  if (sheet && sheet.cutPlan && sheet.cutPlan.mode === 'strict-2stage' && Array.isArray(sheet.cutPlan.steps)) {
+    // W trybie strict 2-stage odpady są wyliczane z symulacji cięć w solverze (S1/S2/S3).
+    // Nie nadpisuj ich geometrią freeRects, bo to scala odpady przez linie cięcia.
     if (!Array.isArray(sheet.wastes)) sheet.wastes = [];
     return;
   }
@@ -12929,8 +13071,9 @@ async function calculate(options = {}){
   commitPendingCalculationDraftRows();
   if (!hasValidCalculationInputs()) return;
 
-  // NOWE: Reset cache order variants przy każdym obliczeniu, aby nowe warianty sortowania były aktywne
+  // NOWE: Reset cache order variants oraz cutPlanCache przy każdym obliczeniu, aby nowe ustawienia zawsze były aktywne
   resetSolverOrderVariantsCache();
+  clearCutPlanCache();
   
   const kerf = parseDim(el('kerf').value, 0);
   mergePanelSawWorkshopConfig({
@@ -14473,7 +14616,30 @@ function runExactPatternMultiSheetPass(itemsToPlace, sheetTypes, kerf, trimMm, d
         if (src.name) sheet.sourceSheetName = src.name;
         if (src.type) sheet.sourceSheetType = src.type;
       }
-      calculateWastes(sheet, k);
+      const strictWastes = computeStrict2StageWastes(
+        sheet.strict2Stage,
+        trim,
+        trim,
+        usableW,
+        usableH,
+        sw,
+        sh,
+        k,
+        trim
+      );
+      for (const w of strictWastes) {
+        if (w && typeof w.w === 'number' && typeof w.h === 'number') {
+          w.type = isUsableWasteDims(w.w, w.h) ? 'usable' : 'scrap';
+        }
+      }
+      sheet.wastes = sortStrict2StageWastesByCutOrder(
+        strictWastes.filter(w => w.w > 5 && w.h > 5),
+        sheet.strict2Stage,
+        trim,
+        trim,
+        usableW,
+        usableH
+      );
       const F = DIM_ROUND_FACTOR;
       const toU = (mm) => Math.round((mm || 0) * F);
       const fromU = (u) => (u || 0) / F;
@@ -14579,6 +14745,20 @@ function normalizeSheetOrientationForBaseEdge(sheet, kerf = 0) {
 
   if (Array.isArray(sheet.wastes)) {
     sheet.wastes = sheet.wastes.map(flipPlainRect);
+    if (flipY && typeof isUsableWasteDims === 'function') {
+      const usableWidthThreshold = sw > 1500 ? 600 : sw * 0.3;
+      const hasExplicitUsableThreshold = (typeof autoWorkshopThresholds !== 'undefined' && autoWorkshopThresholds)
+        || (Math.max(0, parseFloat(typeof usableWasteMinW !== 'undefined' ? usableWasteMinW : 0) || 0) > 0)
+        || (Math.max(0, parseFloat(typeof usableWasteMinH !== 'undefined' ? usableWasteMinH : 0) || 0) > 0);
+      sheet.wastes = sheet.wastes.map(w => {
+        if (!w || typeof w !== 'object') return w;
+        const isBottomWaste = (w.y + w.h) >= sh - 1;
+        const usable = hasExplicitUsableThreshold
+          ? isUsableWasteDims(w.w, w.h)
+          : ((!isBottomWaste && w.w >= usableWidthThreshold && w.h >= 20) || (Math.min(w.w, w.h) >= 150 && w.w * w.h >= 60000));
+        return { ...w, type: usable ? 'usable' : 'scrap' };
+      });
+    }
   }
 
   if (Array.isArray(sheet.freeRects)) {
