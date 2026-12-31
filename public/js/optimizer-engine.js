@@ -4753,12 +4753,13 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
       continue;
     }
 
-    // Wybierz krótszą krawędź jako pierwszy pas (od lewej/góry albo od prawej/dołu)
+    // Wybierz krótszą krawędź jako pierwszy pas — ale gdy na końcu (dół/prawa) leży pas odpadu,
+    // tnij kolejno od krawędzi bazowej (góra/lewa), żeby nie zdejmować całego dużego odpadu na pierwszym cięciu.
     const firstPosU = dirPositions[0];
     const lastPosU = dirPositions[dirPositions.length - 1];
     const nearFirstSizeU = hasLeadingWaste ? leadingWasteGapU : (firstPosU - cutStartU);
     const farFirstSizeU = hasTrailingWaste ? trailingWasteGapU : (cutEndU - lastPosU);
-    const sweepFromFar = farFirstSizeU + EPSU < nearFirstSizeU;
+    const sweepFromFar = !hasTrailingWaste && !hasLeadingWaste && (farFirstSizeU + EPSU < nearFirstSizeU);
     let emittedInNode = 0;
 
     if (sweepFromFar) {
