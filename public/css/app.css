@@ -67,7 +67,7 @@ svg text{
   .header-left{display:flex;align-items:center;gap:14px;min-width:0;flex:1 1 auto}
   .header-title-block{min-width:0}
   .header-logo{display:flex;align-items:center;gap:10px;flex:0 0 auto}
-  .header-logo-mark{height:38px;width:38px;display:block;flex:0 0 auto}
+  .header-logo-mark{height:40px;width:40px;display:block;flex:0 0 auto;border-radius:10px;object-fit:contain;box-shadow:0 2px 6px rgba(0,0,0,0.18)}
   .header-logo-wordmark{font-size:14px;font-weight:700;color:#fff;white-space:nowrap;letter-spacing:-0.01em}
   .header-help-btn{order:3;flex:0 0 auto}
   .header h1{font-size:20px;font-weight:600;line-height:1.2}
