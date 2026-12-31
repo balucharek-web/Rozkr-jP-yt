@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { cutlistFirebaseBridge, type AllowedUserRecord } from '../firebase';
+import {
+  cutlistFirebaseBridge,
+  normalizeDomain,
+  type AllowedDomainRecord,
+  type AllowedUserRecord,
+} from '../firebase';
 import { dataUrlToSafeBlobUrl, formatBytes } from '../services/contactService';
 import type { AuthUser, ContactAttachmentMeta, ContactMessageRecord } from '../types/auth';
 
@@ -38,6 +43,8 @@ export function AdminApp() {
 
   const [allowedUsers, setAllowedUsers] = useState<AllowedUserRecord[]>([]);
   const [usersLoading, setUsersLoading] = useState(true);
+  const [allowedDomains, setAllowedDomains] = useState<AllowedDomainRecord[]>([]);
+  const [domainsLoading, setDomainsLoading] = useState(true);
   const [messages, setMessages] = useState<ContactMessageRecord[]>([]);
   const [messagesLoaded, setMessagesLoaded] = useState(false);
   const [busyMsgId, setBusyMsgId] = useState<string | null>(null);
@@ -47,6 +54,11 @@ export function AdminApp() {
   const [newEmail, setNewEmail] = useState('');
   const [newNote, setNewNote] = useState('');
   const [addingUser, setAddingUser] = useState(false);
+
+  const [newDomain, setNewDomain] = useState('');
+  const [newGroupName, setNewGroupName] = useState('');
+  const [newDomainNote, setNewDomainNote] = useState('');
+  const [addingDomain, setAddingDomain] = useState(false);
 
   const closeAttPreview = useCallback(() => {
     setAttPreview((prev) => {
@@ -85,6 +97,21 @@ export function AdminApp() {
     }
   }, []);
 
+  const loadAllowedDomains = useCallback(async () => {
+    setDomainsLoading(true);
+    try {
+      const rows = await cutlistFirebaseBridge.listAllowedDomains();
+      setAllowedDomains(rows || []);
+    } catch (err) {
+      setBanner({
+        text: (err as Error)?.message || 'Nie udało się pobrać listy grup domenowych.',
+        kind: 'error',
+      });
+    } finally {
+      setDomainsLoading(false);
+    }
+  }, []);
+
   const loadMessages = useCallback(async () => {
     try {
       const rows = (await cutlistFirebaseBridge.listContactMessages()) as unknown as ContactMessageRecord[];
@@ -98,8 +125,9 @@ export function AdminApp() {
 
   const refreshAll = useCallback(() => {
     void loadAllowedUsers();
+    void loadAllowedDomains();
     void loadMessages();
-  }, [loadAllowedUsers, loadMessages]);
+  }, [loadAllowedUsers, loadAllowedDomains, loadMessages]);
 
   useEffect(() => {
     const unsubscribe = cutlistFirebaseBridge.onAuthChange((user) => {
@@ -202,6 +230,72 @@ export function AdminApp() {
     }
   };
 
+  const handleAddDomain = async (e: FormEvent) => {
+    e.preventDefault();
+    const domain = normalizeDomain(newDomain);
+    if (!domain) {
+      setBanner({ text: 'Podaj poprawną domenę e-mail (np. leroymerlin.pl).', kind: 'error' });
+      return;
+    }
+    const groupName = newGroupName.trim();
+    if (!groupName) {
+      setBanner({ text: 'Podaj nazwę grupy.', kind: 'error' });
+      return;
+    }
+    const note = newDomainNote.trim();
+    setAddingDomain(true);
+    setBanner(null);
+    try {
+      await cutlistFirebaseBridge.upsertAllowedDomain({ domain, groupName, note, active: true });
+      setNewDomain('');
+      setNewGroupName('');
+      setNewDomainNote('');
+      setBanner({ text: `Dodano grupę „${groupName}” (@${domain})`, kind: 'success' });
+      await loadAllowedDomains();
+    } catch (err) {
+      setBanner({
+        text: (err as Error)?.message || 'Nie udało się dodać grupy domenowej.',
+        kind: 'error',
+      });
+    } finally {
+      setAddingDomain(false);
+    }
+  };
+
+  const handleToggleDomain = async (entry: AllowedDomainRecord) => {
+    try {
+      await cutlistFirebaseBridge.upsertAllowedDomain({
+        domain: entry.domain,
+        groupName: entry.groupName,
+        note: entry.note,
+        active: !entry.active,
+      });
+      setBanner({
+        text: `${!entry.active ? 'Przywrócono dostęp grupy: ' : 'Zablokowano dostęp grupy: '}@${entry.domain}`,
+        kind: 'success',
+      });
+      await loadAllowedDomains();
+    } catch (err) {
+      setBanner({
+        text: (err as Error)?.message || 'Nie udało się zaktualizować statusu grupy.',
+        kind: 'error',
+      });
+    }
+  };
+
+  const handleRemoveDomain = async (entry: AllowedDomainRecord) => {
+    try {
+      await cutlistFirebaseBridge.deleteAllowedDomain(entry.id);
+      setBanner({ text: `Usunięto grupę: @${entry.domain}`, kind: 'success' });
+      await loadAllowedDomains();
+    } catch (err) {
+      setBanner({
+        text: (err as Error)?.message || 'Nie udało się usunąć grupy domenowej.',
+        kind: 'error',
+      });
+    }
+  };
+
   const handleToggleMessageStatus = async (msg: ContactMessageRecord) => {
     const nextStatus = msg.status === 'done' ? 'open' : 'done';
     setBusyMsgId(msg.id);
@@ -298,6 +392,7 @@ export function AdminApp() {
 
   const activeCount = allowedUsers.filter((u) => u.active).length;
   const blockedCount = allowedUsers.length - activeCount;
+  const activeDomainCount = allowedDomains.filter((d) => d.active).length;
   const openMsgCount = messages.filter((m) => m.status !== 'done').length;
 
   return (
@@ -334,6 +429,10 @@ export function AdminApp() {
           <strong className="summary-value">{usersLoading ? '—' : blockedCount}</strong>
         </div>
         <div className="summary-card">
+          <span className="summary-label">Aktywne grupy (domeny)</span>
+          <strong className="summary-value">{domainsLoading ? '—' : activeDomainCount}</strong>
+        </div>
+        <div className="summary-card">
           <span className="summary-label">Wiadomości kontaktowe (do zrobienia)</span>
           <strong className="summary-value">
             {messagesLoaded ? `${openMsgCount} / ${messages.length}` : '—'}
@@ -344,10 +443,112 @@ export function AdminApp() {
       <section className="summary-card settings-card">
         <div className="section-heading">
           <div>
+            <h2>Grupy użytkowników (domeny e-mail)</h2>
+            <p className="settings-help" style={{ marginBottom: 0 }}>
+              Wszyscy logujący się zweryfikowanym kontem Google z podanej domeny (np.{' '}
+              <strong>leroymerlin.pl</strong>) otrzymają dostęp. Indywidualna blokada na liście
+              użytkowników poniżej ma zawsze wyższy priorytet.
+            </p>
+          </div>
+        </div>
+
+        <form className="add-domain-form" onSubmit={(e) => void handleAddDomain(e)} style={{ marginTop: '14px' }}>
+          <input
+            type="text"
+            maxLength={253}
+            placeholder="Domena e-mail (np. leroymerlin.pl)"
+            required
+            value={newDomain}
+            onChange={(e) => setNewDomain(e.target.value)}
+          />
+          <input
+            type="text"
+            maxLength={80}
+            placeholder="Nazwa grupy (np. Leroy Merlin)"
+            required
+            value={newGroupName}
+            onChange={(e) => setNewGroupName(e.target.value)}
+          />
+          <input
+            type="text"
+            maxLength={120}
+            placeholder="Notatka (opcjonalnie)"
+            value={newDomainNote}
+            onChange={(e) => setNewDomainNote(e.target.value)}
+          />
+          <button type="submit" className="primary" disabled={addingDomain}>
+            + Dodaj grupę
+          </button>
+        </form>
+
+        <div className="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Grupa</th>
+                <th>Domena</th>
+                <th>Notatka</th>
+                <th>Status</th>
+                <th>Dodano</th>
+                <th>Akcje</th>
+              </tr>
+            </thead>
+            <tbody>
+              {domainsLoading ? (
+                <tr>
+                  <td colSpan={6} className="empty">
+                    Ładowanie grup…
+                  </td>
+                </tr>
+              ) : !allowedDomains.length ? (
+                <tr>
+                  <td colSpan={6} className="empty">
+                    Brak zdefiniowanych grup domenowych.
+                  </td>
+                </tr>
+              ) : (
+                allowedDomains.map((entry) => (
+                  <tr key={entry.id}>
+                    <td>
+                      <strong>{entry.groupName}</strong>
+                    </td>
+                    <td>{`@${entry.domain}`}</td>
+                    <td>{entry.note || <span className="muted">—</span>}</td>
+                    <td>
+                      <span className={`status ${entry.active ? 'active' : 'blocked'}`}>
+                        {entry.active ? 'Aktywna' : 'Zablokowana'}
+                      </span>
+                    </td>
+                    <td className="muted">{formatPlDate(entry.createdAt)}</td>
+                    <td>
+                      <div className="action-group">
+                        <button type="button" onClick={() => void handleToggleDomain(entry)}>
+                          {entry.active ? 'Zablokuj' : 'Aktywuj'}
+                        </button>
+                        <button
+                          type="button"
+                          className="danger"
+                          onClick={() => void handleRemoveDomain(entry)}
+                        >
+                          Usuń
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section className="summary-card settings-card">
+        <div className="section-heading">
+          <div>
             <h2>Uprawnieni użytkownicy (biała lista)</h2>
             <p className="settings-help" style={{ marginBottom: 0 }}>
-              Tylko adresy Google znajdujące się na tej liście (oraz konto administratora) mogą korzystać
-              z konfiguratora i synchronizacji projektów w Firebase.
+              Indywidualna lista kont Google (poza aktywnymi grupami domenowymi i kontem administratora).
+              Zablokowanie adresu na tej liście blokuje dostęp nawet wtedy, gdy jego domena jest aktywna.
             </p>
           </div>
         </div>

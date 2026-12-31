@@ -24,6 +24,26 @@
       },
       "required": ["email", "note", "active", "addedBy", "createdAt", "updatedAt"]
     },
+    "AllowedDomain": {
+      "title": "AllowedDomain",
+      "description": "Domain-based user group allowlist record keyed by SHA-256 hex digest of the normalized lowercase domain.",
+      "type": "object",
+      "properties": {
+        "domain": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 253,
+          "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"
+        },
+        "groupName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "note": { "type": "string", "maxLength": 120 },
+        "active": { "type": "boolean" },
+        "addedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["domain", "groupName", "note", "active", "addedBy", "createdAt", "updatedAt"]
+    },
     "UserPublic": {
       "title": "UserPublic",
       "description": "Minimal non-PII user document.",
@@ -114,6 +134,10 @@
     "/allowedUsers/{emailHash}": {
       "schema": { "$ref": "#/entities/AllowedUser" },
       "description": "Invite-only email allowlist managed by administrators."
+    },
+    "/allowedDomains/{domainHash}": {
+      "schema": { "$ref": "#/entities/AllowedDomain" },
+      "description": "Domain-based user group allowlist managed by administrators."
     },
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserPublic" },

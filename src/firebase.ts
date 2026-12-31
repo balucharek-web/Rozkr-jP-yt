@@ -77,6 +77,17 @@ export interface AllowedUserRecord {
   updatedAt: string;
 }
 
+export interface AllowedDomainRecord {
+  id: string;
+  domain: string;
+  groupName: string;
+  note: string;
+  active: boolean;
+  addedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface RawProjectInput {
   id?: string;
   name?: string;
@@ -88,6 +99,16 @@ export interface RawProjectInput {
 
 function normalizeEmail(raw: string): string {
   return String(raw || '').trim().toLowerCase();
+}
+
+const DOMAIN_REGEX = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
+
+export function normalizeDomain(raw: string): string {
+  const cleaned = String(raw || '').trim().toLowerCase().replace(/^@+/, '');
+  if (cleaned.length < 4 || cleaned.length > 253 || !DOMAIN_REGEX.test(cleaned)) {
+    return '';
+  }
+  return cleaned;
 }
 
 async function sha256Hex(text: string): Promise<string> {
@@ -207,10 +228,30 @@ async function resolveIsAdmin(user: User | null): Promise<boolean> {
 async function resolveIsAllowed(user: User | null, isAdmin: boolean): Promise<boolean> {
   if (!user || !user.emailVerified || !user.email) return false;
   if (isAdmin) return true;
+  const email = normalizeEmail(user.email);
   try {
-    const hash = await sha256Hex(user.email);
+    const hash = await sha256Hex(email);
     const snap = await getDoc(doc(db, 'allowedUsers', hash));
-    return snap.exists() && snap.data().active === true;
+    if (snap.exists()) {
+      return snap.data().active === true;
+    }
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    if (code !== 'permission-denied') {
+      return false;
+    }
+  }
+  const parts = email.split('@');
+  if (parts.length !== 2) return false;
+  const domain = normalizeDomain(parts[1]);
+  if (!domain) return false;
+  try {
+    const domainHash = await sha256Hex(domain);
+    const domainSnap = await getDoc(doc(db, 'allowedDomains', domainHash));
+    return domainSnap.exists() && domainSnap.data().active === true;
   } catch {
     return false;
   }
@@ -447,6 +488,98 @@ export const cutlistFirebaseBridge = {
     const path = `allowedUsers/${id}`;
     try {
       await deleteDoc(doc(db, 'allowedUsers', id));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  },
+  // ── Grupy użytkowników po domenie e-mail (panel administratora) ──────────
+  async listAllowedDomains(): Promise<AllowedDomainRecord[]> {
+    const fbUser = auth.currentUser;
+    if (!fbUser || !(await resolveIsAdmin(fbUser))) {
+      throw new Error('Brak uprawnień administratora.');
+    }
+    const path = 'allowedDomains';
+    try {
+      const q = query(collection(db, 'allowedDomains'), limit(200));
+      const snap = await getDocs(q);
+      const rows: AllowedDomainRecord[] = snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          domain: String(data.domain || ''),
+          groupName: String(data.groupName || ''),
+          note: String(data.note || ''),
+          active: data.active === true,
+          addedBy: String(data.addedBy || ''),
+          createdAt: toIsoString(data.createdAt),
+          updatedAt: toIsoString(data.updatedAt),
+        };
+      });
+      rows.sort((a, b) => a.domain.localeCompare(b.domain, 'pl'));
+      return rows;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, path);
+    }
+  },
+  async upsertAllowedDomain(input: {
+    domain: string;
+    groupName: string;
+    note?: string;
+    active?: boolean;
+  }): Promise<string> {
+    const fbUser = auth.currentUser;
+    if (!fbUser || !(await resolveIsAdmin(fbUser))) {
+      throw new Error('Brak uprawnień administratora.');
+    }
+    const domain = normalizeDomain(input.domain);
+    if (!domain) {
+      throw new Error('Podaj poprawną domenę (np. leroymerlin.pl).');
+    }
+    const groupName = String(input.groupName || '').trim().slice(0, 80);
+    if (!groupName) {
+      throw new Error('Podaj nazwę grupy.');
+    }
+    const note = String(input.note || '').trim().slice(0, 120);
+    const active = input.active !== false;
+    const id = await sha256Hex(domain);
+    const ref = doc(db, 'allowedDomains', id);
+    const path = `allowedDomains/${id}`;
+    try {
+      const existing = await getDoc(ref);
+      if (existing.exists()) {
+        await updateDoc(ref, {
+          groupName,
+          note,
+          active,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(ref, {
+          domain,
+          groupName,
+          note,
+          active,
+          addedBy: fbUser.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      return id;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, path);
+    }
+  },
+  async deleteAllowedDomain(idOrDomain: string): Promise<void> {
+    const fbUser = auth.currentUser;
+    if (!fbUser || !(await resolveIsAdmin(fbUser))) {
+      throw new Error('Brak uprawnień administratora.');
+    }
+    const trimmed = String(idOrDomain || '').trim().toLowerCase();
+    const isHash = /^[a-f0-9]{64}$/.test(trimmed);
+    const id = isHash ? trimmed : await sha256Hex(normalizeDomain(trimmed) || trimmed);
+    const path = `allowedDomains/${id}`;
+    try {
+      await deleteDoc(doc(db, 'allowedDomains', id));
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, path);
     }

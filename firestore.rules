@@ -69,6 +69,19 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidAllowedDomain(data) {
+      return data.keys().hasAll(['domain', 'groupName', 'note', 'active', 'addedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['domain', 'groupName', 'note', 'active', 'addedBy', 'createdAt', 'updatedAt'])
+        && data.domain is string && data.domain.size() >= 4 && data.domain.size() <= 253
+        && data.domain.matches('^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$')
+        && data.groupName is string && data.groupName.size() >= 1 && data.groupName.size() <= 80
+        && data.note is string && data.note.size() <= 120
+        && data.active is bool
+        && data.addedBy is string && isValidId(data.addedBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidProject(data) {
       return data.keys().hasAll([
           'ownerId', 'name', 'activeMaterialId', 'materials',
@@ -149,6 +162,30 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['note', 'active', 'updatedAt']);
       allow delete: if isValidId(emailHash) && isAdmin();
+    }
+
+    // ── /allowedDomains/{domainHash} (domain user-group allowlist) ────────
+    match /allowedDomains/{domainHash} {
+      allow get: if isVerified() && isValidId(domainHash)
+        && (isAdmin() || (
+          resource != null
+          && request.auth.token.email.lower().split('@').size() == 2
+          && request.auth.token.email.lower().split('@')[1] == existing().domain.lower()
+        ));
+      allow list: if isAdmin();
+      allow create: if isValidId(domainHash) && isAdmin()
+        && isValidAllowedDomain(incoming())
+        && incoming().addedBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(domainHash) && isAdmin()
+        && isValidAllowedDomain(incoming())
+        && incoming().domain == existing().domain
+        && incoming().addedBy == existing().addedBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['groupName', 'note', 'active', 'updatedAt']);
+      allow delete: if isValidId(domainHash) && isAdmin();
     }
 
     // ── /users/{userId} (non-PII minimal metadata) ────────────────────────
