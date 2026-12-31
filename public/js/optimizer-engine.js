@@ -4803,26 +4803,34 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
     const hasLeadingWaste = leadingWasteGapU > minWasteGapU;
     const hasTrailingWaste = trailingWasteGapU > minWasteGapU;
 
+    // Oceń użyteczność prostokąta odpadu: krótki bok × pole (promuje szerokie, użytkowe resztki zamiast wąskich pasków)
+    const wasteUtilityScore = (gapU, lenU) => {
+      const g = Math.max(0, fromU(gapU));
+      const l = Math.max(0, fromU(lenU));
+      if (g <= 0 || l <= 0) return 0;
+      return Math.min(g, l) * g * l;
+    };
+
     // Jeśli na osi PROSTOPADŁEJ do wybranego kierunku istnieje czysty pełny pas odpadu przy krawędzi
-    // i jest on WIĘKSZY niż odpad w osi chosenDir, oddziel go NAJPIERW pojedynczym cięciem,
-    // aby kolejne cięcia nie przecinały tego dużego odpadu na paski (a wąskie obrzyny nie psuły numeracji S1).
+    // i jest on bardziej użyteczny niż odpad w osi chosenDir, oddziel go NAJPIERW pojedynczym cięciem,
+    // aby kolejne cięcia nie przecinały tej resztki na paski (a wąskie obrzyny nie psuły numeracji S1).
     const crossMinR = chosenDir === 'vertical' ? minYU : minXU;
     const crossMaxR = chosenDir === 'vertical' ? maxYU : maxXU;
     const crossLeadingGapU = Math.max(0, crossMinR - crossStartU);
     const crossTrailingGapU = Math.max(0, crossEndU - crossMaxR);
     const hasCrossLeadingWaste = crossLeadingGapU > minWasteGapU;
     const hasCrossTrailingWaste = crossTrailingGapU > minWasteGapU;
-    const chosenMaxWasteAreaU = Math.max(
-      hasLeadingWaste ? leadingWasteGapU : 0,
-      hasTrailingWaste ? trailingWasteGapU : 0
-    ) * crossLenU;
+    const chosenMaxWasteScore = Math.max(
+      hasLeadingWaste ? wasteUtilityScore(leadingWasteGapU, crossLenU) : 0,
+      hasTrailingWaste ? wasteUtilityScore(trailingWasteGapU, crossLenU) : 0
+    );
     const cutLenPerpU = Math.max(0, cutEndU - cutStartU);
-    const crossMaxWasteAreaU = Math.max(
-      hasCrossLeadingWaste ? crossLeadingGapU : 0,
-      hasCrossTrailingWaste ? crossTrailingGapU : 0
-    ) * cutLenPerpU;
+    const crossMaxWasteScore = Math.max(
+      hasCrossLeadingWaste ? wasteUtilityScore(crossLeadingGapU, cutLenPerpU) : 0,
+      hasCrossTrailingWaste ? wasteUtilityScore(crossTrailingGapU, cutLenPerpU) : 0
+    );
 
-    if ((hasCrossLeadingWaste || hasCrossTrailingWaste) && crossMaxWasteAreaU > chosenMaxWasteAreaU + EPSU) {
+    if ((hasCrossLeadingWaste || hasCrossTrailingWaste) && crossMaxWasteScore > chosenMaxWasteScore + 1e-6) {
       const perpDir = chosenDir === 'vertical' ? 'horizontal' : 'vertical';
       const currPanelSpanPerpU = Math.max(0, crossEndU - crossStartU);
       const peelLeading = hasCrossLeadingWaste && (!hasCrossTrailingWaste || crossLeadingGapU <= crossTrailingGapU);
@@ -4982,8 +4990,33 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
       let currStartU = cutStartU;
       let currRs = rs.slice();
 
+      // Jeśli pierwszy pas zawiera >1 formatkę z większą/szerszą resztką prostopadłą niż wąski obrzyn początkowy,
+      // odłóż odcięcie tego obrzynu do kolejnego etapu, żeby nie przecinać użytecznej resztki.
+      let deferLeadingWaste = false;
+      if (hasLeadingWaste && dirPositions.length > 0 && minBoundR > currStartU + EPSU) {
+        const firstStripEndU = dirPositions[0];
+        const firstNearRs = currRs.filter(r => (chosenDir === 'vertical' ? (r.xU + r.wU) : (r.yU + r.hU)) <= firstStripEndU + EPSU);
+        if (firstNearRs.length > 1) {
+          const leadCrossMinU = Math.min(...firstNearRs.map(r => chosenDir === 'vertical' ? r.yU : r.xU));
+          const leadCrossMaxU = Math.max(...firstNearRs.map(r => chosenDir === 'vertical' ? (r.yU + r.hU) : (r.xU + r.wU)));
+          const leadCrossLeadU = Math.max(0, leadCrossMinU - crossStartU);
+          const leadCrossTrailU = Math.max(0, crossEndU - leadCrossMaxU);
+          const leadCrossMaxGapU = Math.max(
+            leadCrossLeadU > minWasteGapU ? leadCrossLeadU : 0,
+            leadCrossTrailU > minWasteGapU ? leadCrossTrailU : 0
+          );
+          if (leadCrossMaxGapU > minWasteGapU) {
+            const parentLeadScore = wasteUtilityScore(leadingWasteGapU, crossLenU);
+            const childLeadCrossScore = wasteUtilityScore(leadCrossMaxGapU, Math.max(0, firstStripEndU - currStartU));
+            if (childLeadCrossScore > parentLeadScore + 1e-6) {
+              deferLeadingWaste = true;
+            }
+          }
+        }
+      }
+
       // 1. Najpierw oddziel czysty pas odpadu przy krawędzi początkowej (góra/lewa)
-      if (hasLeadingWaste && minBoundR > currStartU + EPSU) {
+      if (hasLeadingWaste && !deferLeadingWaste && minBoundR > currStartU + EPSU) {
         const kerfGapU = Math.min(kerfU, leadingWasteGapU);
         const cutPosU = Math.max(currStartU, minBoundR - kerfGapU);
         const currPanelSpanU = Math.max(0, cutEndU - currStartU);
@@ -5043,8 +5076,30 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
         currRs = farRs;
       }
 
+      // Jeśli ostatni pas zawiera >1 formatkę z większą/szerszą resztką prostopadłą niż wąski obrzyn końcowy
+      // (np. prawa kolumna w pasie 1: 99×760 vs 332×204), odłóż ten obrzyn do kolejnego etapu,
+      // żeby cięcie S2 nie przecinało w połowie użytecznej resztki.
+      let deferTrailingWaste = false;
+      if (hasTrailingWaste && currRs.length > 1 && maxBoundR < cutEndU - EPSU && maxBoundR > currStartU + EPSU) {
+        const tailCrossMinU = Math.min(...currRs.map(r => chosenDir === 'vertical' ? r.yU : r.xU));
+        const tailCrossMaxU = Math.max(...currRs.map(r => chosenDir === 'vertical' ? (r.yU + r.hU) : (r.xU + r.wU)));
+        const tailCrossLeadU = Math.max(0, tailCrossMinU - crossStartU);
+        const tailCrossTrailU = Math.max(0, crossEndU - tailCrossMaxU);
+        const tailCrossMaxGapU = Math.max(
+          tailCrossLeadU > minWasteGapU ? tailCrossLeadU : 0,
+          tailCrossTrailU > minWasteGapU ? tailCrossTrailU : 0
+        );
+        if (tailCrossMaxGapU > minWasteGapU) {
+          const parentTrailScore = wasteUtilityScore(trailingWasteGapU, crossLenU);
+          const childTailCrossScore = wasteUtilityScore(tailCrossMaxGapU, Math.max(0, cutEndU - currStartU));
+          if (childTailCrossScore > parentTrailScore + 1e-6) {
+            deferTrailingWaste = true;
+          }
+        }
+      }
+
       // 3. Jeśli na końcu został czysty pas odpadu, oddziel ostatni użyteczny pas od tego odpadu
-      if (hasTrailingWaste && maxBoundR < cutEndU - EPSU && maxBoundR > currStartU + EPSU) {
+      if (hasTrailingWaste && !deferTrailingWaste && maxBoundR < cutEndU - EPSU && maxBoundR > currStartU + EPSU) {
         const kerfGapU = Math.min(kerfU, trailingWasteGapU);
         const currPanelSpanU = Math.max(0, cutEndU - currStartU);
         steps.push({
@@ -5067,7 +5122,7 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
       if (emittedInNode === 0) return null;
 
       if (currRs.length > 1) {
-        const lastBoxEndU = hasTrailingWaste ? maxBoundR : cutEndU;
+        const lastBoxEndU = (hasTrailingWaste && !deferTrailingWaste) ? maxBoundR : cutEndU;
         queue.push(chosenDir === 'vertical'
           ? { x0U: currStartU, y0U: crossStartU, x1U: lastBoxEndU, y1U: crossEndU, rs: currRs, stage: stage + 1 }
           : { x0U: crossStartU, y0U: currStartU, x1U: crossEndU, y1U: lastBoxEndU, rs: currRs, stage: stage + 1 }

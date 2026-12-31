@@ -1,9 +1,7 @@
 import { memo, useEffect, useRef } from 'react';
 import { callEngineFn } from '../../engine/optimizerBridge';
 import { attachSvgTouchBridge } from '../../engine/touchBridge';
-import type { OptimizationTarget, SummaryStats, TrimPerEdge } from '../../types/cutlist';
-import type { MaterialCosts } from '../../types/project';
-import { CostCalculator } from './CostCalculator';
+import type { OptimizationTarget, TrimPerEdge } from '../../types/cutlist';
 import { EngineExtras } from './EngineExtras';
 
 export interface CuttingWorkspaceProps {
@@ -11,14 +9,9 @@ export interface CuttingWorkspaceProps {
   edgeThicknessMm: number;
   trimPerEdge: TrimPerEdge;
   affectedEdgeGroupsCount: number;
-  summaryStats: SummaryStats;
-  costs: MaterialCosts;
   onChangeTarget: (target: OptimizationTarget | string) => void;
   onChangeEdgeThickness: (mm: number) => void;
   onChangeTrimPerEdge: (trim: TrimPerEdge) => void;
-  onChangeCosts: (patch: Partial<MaterialCosts>) => void;
-  onOpenCsvImport: () => void;
-  onExportCsv: () => void;
   onExportLabelsPdf: () => void;
 }
 
@@ -223,14 +216,9 @@ export function CuttingWorkspace({
   edgeThicknessMm,
   trimPerEdge,
   affectedEdgeGroupsCount,
-  summaryStats,
-  costs,
   onChangeTarget,
   onChangeEdgeThickness,
   onChangeTrimPerEdge,
-  onChangeCosts,
-  onOpenCsvImport,
-  onExportCsv,
   onExportLabelsPdf,
 }: CuttingWorkspaceProps) {
   const mainSvgRef = useRef<SVGSVGElement | null>(null);
@@ -403,22 +391,6 @@ export function CuttingWorkspace({
               <button type="button" className="btn btn-outline" onClick={() => callEngineFn('clearAll')}>
                 Wyczyść
               </button>
-              <button
-                type="button"
-                id="proCsvImportBtn"
-                className="btn btn-outline"
-                onClick={onOpenCsvImport}
-              >
-                Import CSV
-              </button>
-              <button
-                type="button"
-                id="proCsvExportBtn"
-                className="btn btn-outline"
-                onClick={onExportCsv}
-              >
-                Eksport CSV
-              </button>
             </div>
           </div>
         </div>
@@ -491,14 +463,14 @@ export function CuttingWorkspace({
               >
                 Oblicz rozkrój
               </button>
+              <button type="button" className="btn btn-outline" onClick={() => callEngineFn('printSheet')}>
+                Drukuj
+              </button>
               <button type="button" className="btn btn-outline" onClick={() => callEngineFn('exportPDF')}>
                 PDF
               </button>
               <button type="button" className="btn btn-outline" onClick={() => callEngineFn('exportPNG')}>
                 PNG
-              </button>
-              <button type="button" className="btn btn-outline" onClick={() => callEngineFn('printSheet')}>
-                Drukuj
               </button>
               <button
                 type="button"
@@ -518,7 +490,6 @@ export function CuttingWorkspace({
             <div className="card-header">Legenda i podsumowanie</div>
             <div className="card-content">
               <SummaryEngineReadoutsStatic />
-              <CostCalculator stats={summaryStats} costs={costs} onChangeCosts={onChangeCosts} />
             </div>
           </div>
 

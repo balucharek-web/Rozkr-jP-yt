@@ -3,7 +3,6 @@ import { AppFooter } from './components/layout/AppFooter';
 import { AppHeader } from './components/layout/AppHeader';
 import { AccountModal } from './components/modals/AccountModal';
 import { ContactModal } from './components/modals/ContactModal';
-import { CsvImportModal } from './components/modals/CsvImportModal';
 import { HelpModal } from './components/modals/HelpModal';
 import { PrivacyModal } from './components/modals/PrivacyModal';
 import { IosInstallModal } from './components/pwa/IosInstallModal';
@@ -11,7 +10,6 @@ import { OfflineBanner } from './components/pwa/OfflineBanner';
 import { UpdateBanner } from './components/pwa/UpdateBanner';
 import { CuttingWorkspace } from './components/workspace/CuttingWorkspace';
 import { ToastNotification } from './components/workspace/ToastNotification';
-import { createDefaultCosts } from './config/constants';
 import {
   getEngineBridge,
   installCalculateAuthGate,
@@ -22,10 +20,8 @@ import { useAuth } from './hooks/useAuth';
 import { useProjects } from './hooks/useProjects';
 import { usePWA } from './hooks/usePWA';
 import { useToast } from './hooks/useToast';
-import { exportCutlistCsv } from './services/csvService';
 import { exportLabelsPdf } from './services/pdfLabelsService';
 import type { AuthUser } from './types/auth';
-import type { CsvImportRow } from './types/cutlist';
 
 export function App() {
   const { user, loading: authLoading, signIn, signOut, refreshAccess } = useAuth();
@@ -36,7 +32,6 @@ export function App() {
   const [helpOpen, setHelpOpen] = useState(false);
   const [contactOpen, setContactOpen] = useState(false);
   const [privacyOpen, setPrivacyOpen] = useState(false);
-  const [csvOpen, setCsvOpen] = useState(false);
 
   const [accountOpen, setAccountOpen] = useState(false);
   const [accountInitialMsg, setAccountInitialMsg] = useState('');
@@ -114,32 +109,6 @@ export function App() {
     window.location.href = './admin.html';
   }, []);
 
-  const handleExportCsv = useCallback(() => {
-    const bridge = getEngineBridge();
-    if (!bridge) return;
-    const count = exportCutlistCsv(
-      bridge,
-      projects.currentProject.name,
-      projects.activeMaterial?.name || '',
-    );
-    if (count === 0) {
-      toast.showToast('Brak formatek do wyeksportowania.');
-      return;
-    }
-    toast.showToast('Wyeksportowano CSV (gotowy do Excela)');
-  }, [projects.currentProject.name, projects.activeMaterial?.name, toast]);
-
-  const handleImportCsvRows = useCallback(
-    (rows: CsvImportRow[], replaceExisting: boolean) => {
-      const bridge = getEngineBridge();
-      if (!bridge) return;
-      const added = bridge.addImportedItems(rows, replaceExisting);
-      projects.scheduleAutosave();
-      toast.showToast(`Zaimportowano ${added} szt. formatek`);
-    },
-    [projects, toast],
-  );
-
   const handleExportLabelsPdf = useCallback(() => {
     const bridge = getEngineBridge();
     if (!bridge) return;
@@ -161,8 +130,6 @@ export function App() {
       });
   }, [projects.currentProject.name, projects.activeMaterial?.name, toast]);
 
-  const activeCosts = projects.activeMaterial?.costs || createDefaultCosts();
-
   return (
     <>
       <AppHeader
@@ -181,14 +148,9 @@ export function App() {
         edgeThicknessMm={projects.edgeThicknessMm}
         trimPerEdge={projects.trimPerEdge}
         affectedEdgeGroupsCount={projects.affectedEdgeGroupsCount}
-        summaryStats={projects.summaryStats}
-        costs={activeCosts}
         onChangeTarget={projects.setOptimizationTarget}
         onChangeEdgeThickness={projects.setEdgeThickness}
         onChangeTrimPerEdge={projects.setTrimPerEdge}
-        onChangeCosts={projects.updateActiveMaterialCosts}
-        onOpenCsvImport={() => setCsvOpen(true)}
-        onExportCsv={handleExportCsv}
         onExportLabelsPdf={handleExportLabelsPdf}
       />
 
@@ -214,13 +176,6 @@ export function App() {
         onSignOut={signOut}
         onRefreshAccess={refreshAccess}
         onAuthSuccess={handleAuthSuccess}
-      />
-
-      <CsvImportModal
-        open={csvOpen}
-        onClose={() => setCsvOpen(false)}
-        onConfirmImport={handleImportCsvRows}
-        onError={toast.showToast}
       />
 
       <IosInstallModal open={pwa.iosGuideOpen} onClose={pwa.closeIosGuide} />
