@@ -530,8 +530,9 @@ body.printing #printArea { display: block; }
   color: #64748b;
 }
 .print-sheet {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-height: 0;
+  min-width: 0;
   width: 100%;
   display: flex;
   align-items: center;
@@ -608,11 +609,13 @@ body.printing #printArea { display: block; }
   @page { size: A4 landscape; margin: 6mm; }
 
   html, body {
+    display: block !important;
     background: #fff !important;
     margin: 0 !important;
     padding: 0 !important;
     width: auto !important;
     height: auto !important;
+    min-height: 0 !important;
     overflow: visible !important;
   }
 
@@ -620,47 +623,30 @@ body.printing #printArea { display: block; }
   body.printing > * { display: none !important; }
   body.printing #printArea {
     display: block !important;
-    position: static;
-    width: 100%;
-    margin: 0;
-    padding: 0;
+    position: static !important;
+    width: 100% !important;
+    height: auto !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
   }
 
   body.printing .print-page {
     box-sizing: border-box;
-    width: calc(297mm - 14mm);
-    height: calc(210mm - 14mm);
+    position: static;
+    width: 100%;
+    max-width: 283mm;
+    height: 194mm;
     margin: 0 auto;
     padding: 0;
     overflow: hidden;
     page-break-inside: avoid;
     break-inside: avoid;
-    break-after: page;
-    page-break-after: always;
   }
 
-  body.printing .print-page:last-of-type {
-    break-after: auto;
-    page-break-after: auto;
-  }
-}
-
-/* Android Chrome / mobilny dialog druku często ignoruje @page landscape i zostaje w pionie —
-   obracamy zawartość strony o 90°, aby płyta i stopka wypełniały całą kartkę A4 poziomo. */
-@media print and (orientation: portrait) {
-  body.printing .print-page {
-    width: 194mm;
-    height: 280mm;
-  }
-
-  body.printing .print-page-inner {
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    width: 280mm;
-    height: 194mm;
-    transform: translate(-50%, -50%) rotate(90deg);
-    transform-origin: center center;
+  body.printing .print-page + .print-page {
+    break-before: page;
+    page-break-before: always;
   }
 }
 
