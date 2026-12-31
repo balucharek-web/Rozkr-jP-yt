@@ -548,3 +548,149 @@ test('regresja ze zrzutu ekranu (2440x1220): pionowe cięcie 91 mm nie przecina 
   assert.match(ENGINE_SOURCE, /syncSheetWastesFromPlan\(cached\);/);
 });
 
+test('buildCutPlanCacheKey rozróżnia różne grubości rzazu (kerfMm)', () => {
+  const ctx = loadEngineSandbox();
+  vm.runInContext(extractFunction(ENGINE_SOURCE, 'buildCutPlanCacheKey'), ctx);
+  const baseSheet = {
+    sheetW: 2800,
+    sheetH: 2070,
+    trimMm: 10,
+    rects: [{ x: 10, y: 10, w: 500, h: 400, rotated: false }],
+  };
+  const keyK3 = ctx.buildCutPlanCacheKey({ ...baseSheet, kerfMm: 3 });
+  const keyK4 = ctx.buildCutPlanCacheKey({ ...baseSheet, kerfMm: 4 });
+  assert.notEqual(keyK3, keyK4, 'Zmiana kerfMm musi unieważnić cache planu cięć');
+});
+
+test('buildCutPlanMetrics liczy setups po unikalnych wymiarach przykładnicy (cutSizeMm)', () => {
+  const ctx = loadEngineSandbox();
+  vm.runInContext(extractFunction(ENGINE_SOURCE, 'buildCutPlanMetrics'), ctx);
+  const plan = {
+    steps: [
+      { stage: 0, isTrim: true, direction: 'horizontal', position: 10, cutSizeMm: 10, lengthMm: 2800 },
+      { stage: 1, direction: 'horizontal', position: 410, cutSizeMm: 400, lengthMm: 2800 },
+      { stage: 1, direction: 'horizontal', position: 813, cutSizeMm: 400, lengthMm: 2800 },
+      { stage: 1, direction: 'horizontal', position: 1216, cutSizeMm: 400, lengthMm: 2800 },
+      { stage: 1, direction: 'horizontal', position: 1619, cutSizeMm: 400, lengthMm: 2800 },
+      { stage: 2, direction: 'vertical', position: 500, cutSizeMm: 500, lengthMm: 400 },
+    ],
+  };
+  const metrics = ctx.buildCutPlanMetrics(plan);
+  assert.equal(metrics.setups, 2, 'Cztery identyczne pasy 400 mm + jedno cięcie 500 mm powinny dać 2 ustawienia przykładnicy');
+  assert.equal(metrics.uniqueCutSizes, 2);
+  assert.equal(metrics.uniqueY, 5);
+});
+
+test('tryBuildSlicingCutPlanFromRects odrzuca układ bez wymaganego luzu kerf między formatkami', () => {
+  const { tryBuildSlicingCutPlanFromRects } = loadEngineSandbox();
+  const uncuttable = {
+    sheetW: 1000,
+    sheetH: 1000,
+    kerfMm: 3,
+    trimMm: 0,
+    rects: [
+      { id: 'a', x: 0, y: 0, w: 400, h: 400 },
+      { id: 'b', x: 401, y: 0, w: 400, h: 400 }, // tylko 1 mm luzu przy kerf=3 mm
+    ],
+  };
+  assert.equal(tryBuildSlicingCutPlanFromRects(uncuttable), null);
+});
+
+test('validateSheetPhysicalFeasibility wykrywa naruszenie trim, kolizję, brak kerf oraz layout-edges', () => {
+  const ctx = loadEngineSandbox({
+    GEOM_TOL: 0.1,
+    sheetGrainEnabled: false,
+    sheetGrainDirection: 'horizontal',
+    rectsOverlap: (a, b) => (
+      a.x < b.x + b.w - 0.1 && a.x + a.w > b.x + 0.1 &&
+      a.y < b.y + b.h - 0.1 && a.y + a.h > b.y + 0.1
+    ),
+  });
+  vm.runInContext(extractFunction(ENGINE_SOURCE, 'validateSheetPhysicalFeasibility'), ctx);
+
+  const badTrim = {
+    sheetW: 1000, sheetH: 1000, trimMm: 10, kerfMm: 3,
+    rects: [{ id: 'a', x: 5, y: 10, w: 300, h: 300 }],
+    cutPlan: { mode: 'layout-edges', steps: [{ stage: 1 }] },
+  };
+  const trimErrs = ctx.validateSheetPhysicalFeasibility(badTrim, 3, { requireGuillotinePlan: true });
+  assert.ok(trimErrs.some((e) => e.includes('trim=10mm')));
+  assert.ok(trimErrs.some((e) => e.includes('layout-edges')));
+
+  const badKerf = {
+    sheetW: 1000, sheetH: 1000, trimMm: 0, kerfMm: 3,
+    rects: [
+      { id: 'a', x: 0, y: 0, w: 300, h: 300 },
+      { id: 'b', x: 301, y: 0, w: 300, h: 300 },
+    ],
+    cutPlan: { mode: 'layout-slicing', steps: [{ stage: 1 }] },
+  };
+  const kerfErrs = ctx.validateSheetPhysicalFeasibility(badKerf, 3, { requireGuillotinePlan: true });
+  assert.ok(kerfErrs.some((e) => e.includes('odstęp kerf')));
+});
+
+test('maxRectsPack respektuje trimMm, a mergeAdjacentFreeRects zachowuje pełną rozpiętość', () => {
+  const ctx = loadEngineSandbox({
+    sheetTrimMm: 10,
+    sheetGrainEnabled: false,
+    sheetGrainDirection: 'horizontal',
+    getItemPlacementDims: (item) => ({ w: item.w, h: item.h, rotated: false }),
+  });
+  vm.runInContext(
+    [
+      extractFunction(ENGINE_SOURCE, 'subtractRectFromFree'),
+      extractFunction(ENGINE_SOURCE, 'mergeAdjacentFreeRects'),
+      extractFunction(ENGINE_SOURCE, 'maxRectsPack'),
+    ].join('\n\n'),
+    ctx,
+  );
+
+  const packed = ctx.maxRectsPack([{ id: 'r1', w: 500, h: 400 }], 1000, 1000, 3);
+  assert.equal(packed.sheet.trimMm, 10);
+  assert.equal(packed.sheet.rects[0].x, 10);
+  assert.equal(packed.sheet.rects[0].y, 10);
+
+  const merged = ctx.mergeAdjacentFreeRects(
+    [
+      { x: 0, y: 0, w: 200, h: 100 },
+      { x: 0, y: 103, w: 200, h: 100 },
+    ],
+    3,
+    [],
+  );
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].y, 0);
+  assert.equal(merged[0].h, 203);
+});
+
+test('normalizeSheetOrientationForBaseEdge odbija również sheet.freeRects oraz countCuts obsługuje kerf=0', () => {
+  const { normalizeSheetOrientationForBaseEdge } = loadEngineSandbox();
+  const sheet = {
+    sheetW: 1000,
+    sheetH: 500,
+    kerfMm: 3,
+    trimMm: 0,
+    rects: [{ id: 'r1', x: 0, y: 0, w: 400, h: 200 }],
+    wastes: [{ x: 0, y: 450, w: 1000, h: 50, type: 'scrap' }],
+    freeRects: [{ x: 0, y: 450, w: 1000, h: 50 }],
+    cutPlan: {
+      mode: 'layout-slicing',
+      steps: [
+        {
+          stage: 1, direction: 'horizontal', cutSide: 'far', isWasteCut: true,
+          position: 447, lengthMm: 1000, startMm: 0, endMm: 1000,
+          panelW: 1000, panelH: 500, cutSizeMm: 50, remnantSizeMm: 447,
+        },
+      ],
+    },
+  };
+  assert.equal(normalizeSheetOrientationForBaseEdge(sheet, 3), true);
+  assert.equal(sheet.freeRects[0].y, 0);
+  assert.equal(sheet.freeRects[0].h, 50);
+
+  // countCuts nie może zamieniać jawnego kerf="0" na 3 mm
+  assert.match(ENGINE_SOURCE, /const rawKerfVal = rawKerfStr !== '' \? parseFloat\(rawKerfStr\) : NaN;/);
+  assert.match(ENGINE_SOURCE, /if \(planMode !== 'layout-slicing' && planMode !== 'strict-2stage'\) continue;/);
+});
+
+

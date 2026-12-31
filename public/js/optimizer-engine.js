@@ -3333,55 +3333,104 @@ function getPhysicalGrainDir(rect) {
   return rect.grain === 'horizontal' ? 'vertical' : 'horizontal';
 }
 
+function validateSheetPhysicalFeasibility(sheet, kerf, options = {}) {
+  const errors = [];
+  if (!sheet || !Array.isArray(sheet.rects) || sheet.rects.length === 0) return errors;
+  const tol = typeof GEOM_TOL === 'number' ? GEOM_TOL : 0.1;
+  const safeKerf = roundDim(Math.max(0, Number(sheet.kerfMm != null ? sheet.kerfMm : kerf) || 0));
+  const rawTrim = sheet.trimMm != null
+    ? Number(sheet.trimMm)
+    : (typeof sheetTrimMm !== 'undefined' ? Number(sheetTrimMm) : 0);
+  const trim = roundDim(Math.max(0, Number.isFinite(rawTrim) ? rawTrim : 0));
+  const sheetW = Number(sheet.sheetW) || 0;
+  const sheetH = Number(sheet.sheetH) || 0;
+  const originX = trim;
+  const originY = trim;
+  const usableMaxX = sheetW - originX;
+  const usableMaxY = sheetH - originY;
+  const label = options.sheetLabel || 'Płyta';
+  const rects = sheet.rects;
+
+  for (const r of rects) {
+    if (!r) continue;
+    if (r.x < -tol || r.y < -tol || r.x + r.w > sheetW + tol || r.y + r.h > sheetH + tol) {
+      errors.push(`${label}: formatka ${r.w}×${r.h} poza obrysem płyty (x=${Math.round(r.x)}, y=${Math.round(r.y)}).`);
+    }
+    if (trim > DIM_EPS) {
+      if (r.x < originX - tol || r.y < originY - tol || (r.x + r.w) > usableMaxX + tol || (r.y + r.h) > usableMaxY + tol) {
+        errors.push(`${label}: formatka ${r.w}×${r.h} wchodzi w margines trim=${trim}mm.`);
+      }
+    }
+    if (typeof sheetGrainEnabled !== 'undefined' && sheetGrainEnabled && typeof getPhysicalGrainDir === 'function') {
+      const phys = getPhysicalGrainDir(r);
+      if (phys !== 'any' && phys !== sheetGrainDirection) {
+        errors.push(`${label}: formatka ${r.w}×${r.h} ma niezgodne usłojenie po obrocie (jest ${phys}, płyta ${sheetGrainDirection}).`);
+      }
+    }
+  }
+
+  for (let i = 0; i < rects.length; i++) {
+    const a = rects[i];
+    if (!a) continue;
+    for (let j = i + 1; j < rects.length; j++) {
+      const b = rects[j];
+      if (!b) continue;
+      if (typeof rectsOverlap === 'function' && rectsOverlap(a, b)) {
+        errors.push(`${label}: kolizja formatek ${a.w}×${a.h} i ${b.w}×${b.h}.`);
+        continue;
+      }
+      if (safeKerf > DIM_EPS) {
+        const overlapX = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+        const overlapY = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+        if (overlapY > tol && overlapX <= tol) {
+          const gapX = Math.max(b.x - (a.x + a.w), a.x - (b.x + b.w));
+          if (gapX + tol < safeKerf) {
+            errors.push(`${label}: za mały odstęp kerf w poziomie między ${a.w}×${a.h} i ${b.w}×${b.h} (gap=${gapX.toFixed(1)}mm, kerf=${safeKerf}mm).`);
+          }
+        } else if (overlapX > tol && overlapY <= tol) {
+          const gapY = Math.max(b.y - (a.y + a.h), a.y - (b.y + b.h));
+          if (gapY + tol < safeKerf) {
+            errors.push(`${label}: za mały odstęp kerf w pionie między ${a.w}×${a.h} i ${b.w}×${b.h} (gap=${gapY.toFixed(1)}mm, kerf=${safeKerf}mm).`);
+          }
+        }
+      }
+    }
+  }
+
+  if (options.requireGuillotinePlan) {
+    const mode = sheet.cutPlan && sheet.cutPlan.mode;
+    const steps = sheet.cutPlan && Array.isArray(sheet.cutPlan.steps) ? sheet.cutPlan.steps : [];
+    const usableSteps = steps.filter(s => s && !s.isTrim && s.stage !== 0);
+    if (mode !== 'strict-2stage' && mode !== 'layout-slicing') {
+      errors.push(`${label}: plan cięcia nie jest poprawnym drzewem gilotynowym (mode=${mode || 'brak'}).`);
+    } else if (rects.length >= 2 && usableSteps.length < rects.length - 1) {
+      errors.push(`${label}: zbyt mało cięć gilotynowych (${usableSteps.length} dla ${rects.length} formatek).`);
+    }
+  }
+
+  return errors;
+}
+
 function validateStrict2StageSheets(sheetsToValidate, kerf) {
   const errors = [];
   const tol = GEOM_TOL;
 
   kerf = roundDim(kerf);
-  const trim = roundDim(Math.max(0, parseFloat(sheetTrimMm) || 0));
 
   for (let si = 0; si < (sheetsToValidate || []).length; si++) {
     const sheet = sheetsToValidate[si];
     if (!sheet || !sheet.cutPlan || sheet.cutPlan.mode !== 'strict-2stage') continue;
 
+    const sheetKerf = roundDim(Math.max(0, Number(sheet.kerfMm != null ? sheet.kerfMm : kerf) || 0));
     const sheetW = sheet.sheetW;
     const sheetH = sheet.sheetH;
     const firstStage = sheet.cutPlan.firstStage;
-
-    const originX = trim;
-    const originY = trim;
-    const usableMaxX = sheetW - originX;
-    const usableMaxY = sheetH - originY;
-
-    // Bounds + grain
-    for (const r of sheet.rects || []) {
-      if (r.x < -tol || r.y < -tol || r.x + r.w > sheetW + tol || r.y + r.h > sheetH + tol) {
-        errors.push(`Płyta ${si + 1}: formatka ${r.w}×${r.h} poza obrysem płyty (x=${Math.round(r.x)}, y=${Math.round(r.y)}).`);
-      }
-
-      if (trim > DIM_EPS) {
-        if (r.x < originX - tol || r.y < originY - tol || (r.x + r.w) > usableMaxX + tol || (r.y + r.h) > usableMaxY + tol) {
-          errors.push(`Płyta ${si + 1}: formatka ${r.w}×${r.h} wchodzi w margines trim=${trim}mm.`);
-        }
-      }
-
-      if (sheetGrainEnabled) {
-        const phys = getPhysicalGrainDir(r);
-        if (phys !== 'any' && phys !== sheetGrainDirection) {
-          errors.push(`Płyta ${si + 1}: formatka ${r.w}×${r.h} ma niezgodne usłojenie po obrocie (jest ${phys}, płyta ${sheetGrainDirection}).`);
-        }
-      }
-    }
-
-    // Overlaps
     const rects = (sheet.rects || []).slice();
-    for (let i = 0; i < rects.length; i++) {
-      for (let j = i + 1; j < rects.length; j++) {
-        if (rectsOverlap(rects[i], rects[j])) {
-          errors.push(`Płyta ${si + 1}: kolizja formatek ${rects[i].w}×${rects[i].h} i ${rects[j].w}×${rects[j].h}.`);
-        }
-      }
-    }
+
+    errors.push(...validateSheetPhysicalFeasibility(sheet, sheetKerf, {
+      sheetLabel: `Płyta ${si + 1}`,
+      requireGuillotinePlan: true
+    }));
 
     // 2-stage strip feasibility
     if (firstStage === 'horizontal') {
@@ -3397,8 +3446,8 @@ function validateStrict2StageSheets(sheetsToValidate, kerf) {
         for (let i = 1; i < strips.length; i++) {
           const prevEnd = strips[i - 1].start + strips[i - 1].size;
           const gap = strips[i].start - prevEnd;
-          if (gap + tol < kerf) {
-            errors.push(`Płyta ${si + 1}: za mały odstęp między pasami (gap=${gap.toFixed(1)}mm, kerf=${kerf}mm).`);
+          if (gap + tol < sheetKerf) {
+            errors.push(`Płyta ${si + 1}: za mały odstęp między pasami (gap=${gap.toFixed(1)}mm, kerf=${sheetKerf}mm).`);
           }
         }
 
@@ -3409,8 +3458,8 @@ function validateStrict2StageSheets(sheetsToValidate, kerf) {
           for (let j = 1; j < subs.length; j++) {
             const prevEnd = subs[j - 1].start + subs[j - 1].size;
             const gap = subs[j].start - prevEnd;
-            if (gap + tol < kerf) {
-              errors.push(`Płyta ${si + 1}: za mały odstęp kerf między kolumnami w pasie (gap=${gap.toFixed(1)}mm, kerf=${kerf}mm).`);
+            if (gap + tol < sheetKerf) {
+              errors.push(`Płyta ${si + 1}: za mały odstęp kerf między kolumnami w pasie (gap=${gap.toFixed(1)}mm, kerf=${sheetKerf}mm).`);
             }
           }
         }
@@ -4415,22 +4464,33 @@ function buildCutPlanMetrics(cutPlan) {
       totalCutLengthMm: 0,
       directionChanges: 0,
       uniqueX: 0,
-      uniqueY: 0
+      uniqueY: 0,
+      uniqueCutSizes: 0
     };
   }
 
   const xSet = new Set();
   const ySet = new Set();
+  const fenceSetups = new Set();
   let totalLen = 0;
   let directionChanges = 0;
   let prevDir = null;
 
   for (const step of cutPlan.steps) {
     if (!step) continue;
-    if (step.direction === 'vertical') {
+    const isVert = step.direction === 'vertical';
+    const isHorz = step.direction === 'horizontal';
+    if (isVert) {
       if (typeof step.position === 'number') xSet.add(Math.round(step.position));
-    } else if (step.direction === 'horizontal') {
+    } else if (isHorz) {
       if (typeof step.position === 'number') ySet.add(Math.round(step.position));
+    }
+    if ((isVert || isHorz) && !step.isTrim) {
+      if (typeof step.cutSizeMm === 'number' && Number.isFinite(step.cutSizeMm) && step.cutSizeMm > 0) {
+        fenceSetups.add(`${step.direction}:${Math.round(step.cutSizeMm * 10)}`);
+      } else if (typeof step.position === 'number' && Number.isFinite(step.position)) {
+        fenceSetups.add(`${step.direction}:p${Math.round(step.position * 10)}`);
+      }
     }
     if (typeof step.lengthMm === 'number') totalLen += step.lengthMm;
 
@@ -4438,13 +4498,15 @@ function buildCutPlanMetrics(cutPlan) {
     if (step.direction) prevDir = step.direction;
   }
 
+  const uniqueCutSizes = fenceSetups.size;
   return {
     steps: cutPlan.steps.length,
-    setups: xSet.size + ySet.size,
+    setups: uniqueCutSizes > 0 ? uniqueCutSizes : (xSet.size + ySet.size),
     totalCutLengthMm: Math.round(totalLen),
     directionChanges,
     uniqueX: xSet.size,
-    uniqueY: ySet.size
+    uniqueY: ySet.size,
+    uniqueCutSizes
   };
 }
 
@@ -4503,11 +4565,15 @@ function buildCutPlanCacheKey(sheet) {
   const sw = roundDim(sheet.sheetW);
   const sh = roundDim(sheet.sheetH);
   const trimVal = roundDim(Math.max(0, Number(sheet.trimMm != null ? sheet.trimMm : (typeof sheetTrimMm !== 'undefined' ? sheetTrimMm : 0)) || 0));
+  const rawKerf = sheet.kerfMm != null
+    ? Number(sheet.kerfMm)
+    : (typeof el === 'function' && el('kerf') && el('kerf').value !== '' ? parseFloat(el('kerf').value) : 0);
+  const kerfVal = roundDim(Math.max(0, Number.isFinite(rawKerf) ? rawKerf : 0));
   const rectSig = (sheet.rects || [])
     .map(r => roundDim(r.x) + ',' + roundDim(r.y) + ',' + roundDim(r.w) + ',' + roundDim(r.h) + ',' + (r.rotated ? 1 : 0))
     .sort()
     .join('|');
-  return sw + 'x' + sh + '|t' + trimVal + '|' + rectSig;
+  return sw + 'x' + sh + '|t' + trimVal + '|k' + kerfVal + '|' + rectSig;
 }
 
 function storeCutPlanInCache(sheet, plan) {
@@ -4760,15 +4826,24 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
       if (posU <= minBound + EPSU || posU >= maxBound - EPSU) continue;
       let near = 0;
       let far = 0;
+      let maxNearEndU = -Infinity;
+      let minFarStartU = Infinity;
       let ok = true;
       for (const r of rs) {
         const r0 = dir === 'vertical' ? r.xU : r.yU;
         const r1 = dir === 'vertical' ? (r.xU + r.wU) : (r.yU + r.hU);
         if (r0 + EPSU < posU && posU + EPSU < r1) { ok = false; break; }
-        if (r1 <= posU + EPSU) near++;
-        else if (r0 >= posU - EPSU) far++;
+        if (r1 <= posU + EPSU) {
+          near++;
+          if (r1 > maxNearEndU) maxNearEndU = r1;
+        } else if (r0 >= posU - EPSU) {
+          far++;
+          if (r0 < minFarStartU) minFarStartU = r0;
+        }
       }
       if (!ok || near === 0 || far === 0) continue;
+      // Wymuś fizyczny luz na grubość tarczy piły (kerf) między częściami po obu stronach cięcia
+      if (kerfU > 0 && (minFarStartU - maxNearEndU) + EPSU < kerfU) continue;
       valid.push({
         dir,
         posU,
@@ -4810,7 +4885,7 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
     const maxXU = Math.max(...rs.map(r => r.xU + r.wU));
     const minYU = Math.min(...rs.map(r => r.yU));
     const maxYU = Math.max(...rs.map(r => r.yU + r.hU));
-    const minWasteGapU = Math.max(kerfU + EPSU, toU(5));
+    const minWasteGapU = kerfU > 0 ? (kerfU + EPSU) : toU(1);
 
     const pushChildIfNeeded = (bx0U, by0U, bx1U, by1U, childRs, nextStage) => {
       if (!childRs || childRs.length === 0) {
@@ -5005,30 +5080,6 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
       let currRs = rs.slice();
       const revPositions = dirPositions.slice().reverse();
 
-      // 1. Najpierw oddziel czysty pas odpadu na końcu (np. cały odpad 2800×724 mm w jednym kawałku)
-      if (hasTrailingWaste && maxBoundR < currEndU - EPSU) {
-        const kerfGapU = Math.min(kerfU, trailingWasteGapU);
-        const currPanelSpanU = Math.max(0, currEndU - cutStartU);
-        steps.push({
-          stage,
-          direction: chosenDir,
-          cutSide: 'far',
-          isWasteCut: true,
-          position: roundDim(fromU(maxBoundR)),
-          lengthMm: roundDim(fromU(crossLenU)),
-          startMm: roundDim(fromU(crossStartU)),
-          endMm: roundDim(fromU(crossEndU)),
-          panelW: roundDim(fromU(chosenDir === 'vertical' ? currPanelSpanU : crossLenU)),
-          panelH: roundDim(fromU(chosenDir === 'vertical' ? crossLenU : currPanelSpanU)),
-          cutSizeMm: roundDim(fromU(Math.max(0, currEndU - (maxBoundR + kerfGapU)))),
-          remnantSizeMm: roundDim(fromU(Math.max(0, maxBoundR - cutStartU)))
-        });
-        if (chosenDir === 'vertical') recordWasteRectU(maxBoundR + kerfGapU, crossStartU, currEndU, crossEndU);
-        else recordWasteRectU(crossStartU, maxBoundR + kerfGapU, crossEndU, currEndU);
-        emittedInNode++;
-        currEndU = maxBoundR;
-      }
-
       for (const posU of revPositions) {
         if (posU <= cutStartU + EPSU || posU >= currEndU - EPSU) continue;
         const nearRs = currRs.filter(r => (chosenDir === 'vertical' ? (r.xU + r.wU) : (r.yU + r.hU)) <= posU + EPSU);
@@ -5066,37 +5117,12 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
         currRs = nearRs;
       }
 
-      // 3. Jeśli przy krawędzi początkowej został pas odpadu, oddziel ostatni użyteczny pas od odpadu
-      if (hasLeadingWaste && minBoundR > cutStartU + EPSU && minBoundR < currEndU - EPSU) {
-        const kerfGapU = Math.min(kerfU, leadingWasteGapU);
-        const cutPosU = Math.max(cutStartU, minBoundR - kerfGapU);
-        const currPanelSpanU = Math.max(0, currEndU - cutStartU);
-        steps.push({
-          stage,
-          direction: chosenDir,
-          cutSide: 'far',
-          isWasteCut: false,
-          position: roundDim(fromU(cutPosU)),
-          lengthMm: roundDim(fromU(crossLenU)),
-          startMm: roundDim(fromU(crossStartU)),
-          endMm: roundDim(fromU(crossEndU)),
-          panelW: roundDim(fromU(chosenDir === 'vertical' ? currPanelSpanU : crossLenU)),
-          panelH: roundDim(fromU(chosenDir === 'vertical' ? crossLenU : currPanelSpanU)),
-          cutSizeMm: roundDim(fromU(Math.max(0, currEndU - minBoundR))),
-          remnantSizeMm: roundDim(fromU(Math.max(0, cutPosU - cutStartU)))
-        });
-        if (chosenDir === 'vertical') recordWasteRectU(cutStartU, crossStartU, cutPosU, crossEndU);
-        else recordWasteRectU(crossStartU, cutStartU, crossEndU, cutPosU);
-        emittedInNode++;
-      }
-
       if (emittedInNode === 0) return null;
 
-      const firstBoxStartU = hasLeadingWaste ? minBoundR : cutStartU;
       if (chosenDir === 'vertical') {
-        pushChildIfNeeded(firstBoxStartU, crossStartU, currEndU, crossEndU, currRs, stage + 1);
+        pushChildIfNeeded(cutStartU, crossStartU, currEndU, crossEndU, currRs, stage + 1);
       } else {
-        pushChildIfNeeded(crossStartU, firstBoxStartU, crossEndU, currEndU, currRs, stage + 1);
+        pushChildIfNeeded(crossStartU, cutStartU, crossEndU, currEndU, currRs, stage + 1);
       }
     } else {
       let currStartU = cutStartU;
@@ -10275,12 +10301,19 @@ function hybridPack(itemsToPlace, sw, sh, kerf) {
 
 function maxRectsPack(itemsToPlace, sw, sh, kerf, options = {}) {
   const sheet = createSheet(sw, sh);
+  const rawTrim = options && options.trimMm != null
+    ? Number(options.trimMm)
+    : (typeof sheetTrimMm !== 'undefined' ? Number(sheetTrimMm) : 0);
+  const trim = roundDim(Math.max(0, Number.isFinite(rawTrim) ? rawTrim : 0));
+  const safeTrim = (sw > 2 * trim + DIM_EPS && sh > 2 * trim + DIM_EPS) ? trim : 0;
+  const maxX = sw - safeTrim;
+  const maxY = sh - safeTrim;
   sheet.solverFamily = 'maxrects';
-  sheet.trimMm = 0;
+  sheet.trimMm = safeTrim;
   sheet.kerfMm = kerf;
   const placed = [];
   const notPlaced = [];
-  let freeRects = [{ x: 0, y: 0, w: sw, h: sh }];
+  let freeRects = [{ x: safeTrim, y: safeTrim, w: Math.max(0, sw - 2 * safeTrim), h: Math.max(0, sh - 2 * safeTrim) }];
   const rawHeuristic = (options && options.heuristic) ? String(options.heuristic) : 'short-side';
   const heuristic = ({
     'bssf': 'short-side',
@@ -10372,8 +10405,8 @@ function maxRectsPack(itemsToPlace, sw, sh, kerf, options = {}) {
     for (const orient of orientations) {
       for (let i = 0; i < freeRects.length; i++) {
         const fr = freeRects[i];
-        const needsKerfRight = (fr.x + orient.w < sw - 0.1);
-        const needsKerfBottom = (fr.y + orient.h < sh - 0.1);
+        const needsKerfRight = (fr.x + orient.w < maxX - 0.1);
+        const needsKerfBottom = (fr.y + orient.h < maxY - 0.1);
         const effectiveW = orient.w + (needsKerfRight ? kerf : 0);
         const effectiveH = orient.h + (needsKerfBottom ? kerf : 0);
 
@@ -11070,11 +11103,14 @@ function optimizedMultiStrategy(itemsToPlace, sw, sh, kerf) {
             packedSheet.solverFamily = 'maxrects';
             calculateWastes(packedSheet, kerf);
             rebuildCutPlanFromLayout(packedSheet);
+            const planMode = packedSheet.cutPlan && packedSheet.cutPlan.mode;
             const planStepsCount = packedSheet.cutPlan && Array.isArray(packedSheet.cutPlan.steps)
               ? packedSheet.cutPlan.steps.filter(s => s && !s.isTrim && s.stage !== 0).length
               : 0;
-            // odrzucamy układy niegilotynowe, których nie da się wyciąć przelotowo na pile
+            // odrzucamy układy niegilotynowe (np. layout-edges) oraz niespełniające ograniczeń fizycznych
+            if (planMode !== 'layout-slicing' && planMode !== 'strict-2stage') continue;
             if (packedSheet.rects.length >= 2 && planStepsCount < Math.max(1, packedSheet.rects.length - 1)) continue;
+            if (validateSheetPhysicalFeasibility(packedSheet, kerf, { requireGuillotinePlan: true }).length > 0) continue;
             const normalized = normalizeSingleSheetCandidate(
               packedSheet,
               Array.isArray(result.notPlaced) ? result.notPlaced.length : Math.max(0, baseItems.length - packedSheet.rects.length),
@@ -11496,12 +11532,15 @@ function mergeAdjacentFreeRects(rects, kerf, placedRects) {
 
         if (Math.abs(a.x - b.x) < 0.1 && Math.abs(a.w - b.w) < 0.1) {
           if (Math.abs(a.y + a.h - b.y) < kerfTol) {
-            a.h += b.h;
+            const nextY = Math.min(a.y, b.y);
+            a.h = Math.max(a.y + a.h, b.y + b.h) - nextY;
+            a.y = nextY;
             result.splice(j, 1);
             merged = true;
           } else if (Math.abs(b.y + b.h - a.y) < kerfTol) {
-            a.y = b.y;
-            a.h += b.h;
+            const nextY = Math.min(a.y, b.y);
+            a.h = Math.max(a.y + a.h, b.y + b.h) - nextY;
+            a.y = nextY;
             result.splice(j, 1);
             merged = true;
           }
@@ -11509,12 +11548,15 @@ function mergeAdjacentFreeRects(rects, kerf, placedRects) {
 
         if (!merged && Math.abs(a.y - b.y) < 0.1 && Math.abs(a.h - b.h) < 0.1) {
           if (Math.abs(a.x + a.w - b.x) < kerfTol) {
-            a.w += b.w;
+            const nextX = Math.min(a.x, b.x);
+            a.w = Math.max(a.x + a.w, b.x + b.w) - nextX;
+            a.x = nextX;
             result.splice(j, 1);
             merged = true;
           } else if (Math.abs(b.x + b.w - a.x) < kerfTol) {
-            a.x = b.x;
-            a.w += b.w;
+            const nextX = Math.min(a.x, b.x);
+            a.w = Math.max(a.x + a.w, b.x + b.w) - nextX;
+            a.x = nextX;
             result.splice(j, 1);
             merged = true;
           }
@@ -11557,8 +11599,9 @@ function countCuts() {
     if (rects.length === 0) return 0;
 
     // POPRAWKA 4: Math.max(0.01,...) zabezpiecza przed kerf=0 który mógłby
-    // spowodować brak scalania identycznych pozycji cięć
-    const kerfMm = Math.max(0.01, parseFloat((el('kerf') && el('kerf').value) || '3') || 3);
+    const rawKerfStr = el('kerf') ? String(el('kerf').value).trim() : '';
+    const rawKerfVal = rawKerfStr !== '' ? parseFloat(rawKerfStr) : NaN;
+    const kerfMm = Math.max(0.01, Number.isFinite(rawKerfVal) && rawKerfVal >= 0 ? rawKerfVal : 3);
     // POPRAWKA 3: usunięto błędne +1 mm — tolerancja równa dokładnie kerf
     const KERF_U = toU(kerfMm);
     const EPSU = 1;
@@ -13469,7 +13512,7 @@ function compactStrictMultiSheetSolution(baseResult, allItems, kerf) {
     for (const sourceInfo of sourceCandidates) {
       const source = workingSheets[sourceInfo.index];
       const sourceRects = Array.isArray(source && source.rects) ? source.rects : [];
-      if (sourceRects.length === 0 || sourceRects.length > 10) continue;
+      if (sourceRects.length === 0 || sourceRects.length > 16) continue;
 
       const targetCandidates = workingSheets
         .map((sheet, index) => getPlacedSheetStats(sheet, index))
@@ -14267,7 +14310,7 @@ function runExactPatternMultiSheetPass(itemsToPlace, sheetTypes, kerf, trimMm, d
 
       let bestStrip = null;
       let bestStripScore = -Infinity;
-      const sortedHeights = Array.from(anchorHeights).sort((a, b) => b - a).slice(0, 8);
+      const sortedHeights = Array.from(anchorHeights).sort((a, b) => b - a).slice(0, 16);
       for (const bandH of sortedHeights) {
         const dpCands = [];
         for (const [key, arr] of workCounts.entries()) {
@@ -14431,8 +14474,27 @@ function runExactPatternMultiSheetPass(itemsToPlace, sheetTypes, kerf, trimMm, d
         if (src.type) sheet.sourceSheetType = src.type;
       }
       calculateWastes(sheet, k);
-      rebuildCutPlanFromLayout(sheet);
-      if (!sheet.cutPlan || !Array.isArray(sheet.cutPlan.steps) || (sheet.rects.length >= 2 && sheet.cutPlan.steps.filter(s => s && !s.isTrim && s.stage !== 0).length < sheet.rects.length - 1)) {
+      const F = DIM_ROUND_FACTOR;
+      const toU = (mm) => Math.round((mm || 0) * F);
+      const fromU = (u) => (u || 0) / F;
+      const strictSteps = buildStrict2StageCutPlanSteps(pattern.strict2Stage.strips, cfg.firstStage, {
+        toU,
+        fromU,
+        originXU: toU(trim),
+        originYU: toU(trim),
+        usableSwU: toU(usableW),
+        usableShU: toU(usableH),
+        sw,
+        sh,
+        swU: toU(sw),
+        EPSU: 1,
+        kerfU: toU(k),
+        trim
+      });
+      sheet.cutPlan = { mode: 'strict-2stage', firstStage: cfg.firstStage, steps: strictSteps };
+      sheet.cutMetrics = buildCutPlanMetrics(sheet.cutPlan);
+      storeCutPlanInCache(sheet, sheet.cutPlan);
+      if (validateSheetPhysicalFeasibility(sheet, k, { requireGuillotinePlan: true }).length > 0) {
         validRun = false;
         break;
       }
@@ -14512,6 +14574,19 @@ function normalizeSheetOrientationForBaseEdge(sheet, kerf = 0) {
         next.y = roundDim(Math.max(0, sh - ((Number(w.y) || 0) + (Number(w.h) || 0))));
       } else {
         next.x = roundDim(Math.max(0, sw - ((Number(w.x) || 0) + (Number(w.w) || 0))));
+      }
+      return next;
+    });
+  }
+
+  if (Array.isArray(sheet.freeRects)) {
+    sheet.freeRects = sheet.freeRects.map(fr => {
+      if (!fr || typeof fr !== 'object') return fr;
+      const next = { ...fr };
+      if (flipY) {
+        next.y = roundDim(Math.max(0, sh - ((Number(fr.y) || 0) + (Number(fr.h) || 0))));
+      } else {
+        next.x = roundDim(Math.max(0, sw - ((Number(fr.x) || 0) + (Number(fr.w) || 0))));
       }
       return next;
     });
@@ -14662,7 +14737,7 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
   const strictLocalItemLimit = useDeepImprovementLimits ? Math.max(profile.localSearchMaxItems, wasteSearchProfile.localSearchMaxItems) : profile.localSearchMaxItems;
   const strictClusterProblemLimit = useDeepImprovementLimits ? Math.max(profile.clusterRepackMaxProblemSize, wasteSearchProfile.clusterRepackMaxProblemSize) : profile.clusterRepackMaxProblemSize;
   const strictClusterItemLimit = useDeepImprovementLimits ? Math.max(profile.clusterRepackMaxItems, wasteSearchProfile.clusterRepackMaxItems) : profile.clusterRepackMaxItems;
-  const allowStrictCompaction = panelSawStrict2Stage && !adaptiveLargeProblem && sortedItems.length <= 90 && sortedSheets.length <= 10;
+  const allowStrictCompaction = !adaptiveLargeProblem && sortedItems.length <= 90 && sortedSheets.length <= 10;
   const enableStrictLocalSearch = panelSawStrict2Stage && !adaptiveLargeProblem && !adaptiveHugeProblem && (profile.enableLocalSearch || wasteTarget || remnantsTarget || productionTarget) && problemSize <= strictLocalProblemLimit && sortedItems.length <= strictLocalItemLimit;
   const enableStrictClusterRepack = panelSawStrict2Stage && !adaptiveLargeProblem && !adaptiveHugeProblem && (profile.enableClusterRepack || wasteTarget || remnantsTarget || productionTarget) && problemSize <= strictClusterProblemLimit && sortedItems.length <= strictClusterItemLimit;
   const itemVariants = buildItemOrderVariants(sortedItems).slice(0, maxItemVariants);
@@ -14706,7 +14781,7 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
     if (allUniformSheets && firstSheetDef.w > 0 && firstSheetDef.h > 0) {
       const globalCutlistRaw = cutlistGuillotinePack(sortedItems, firstSheetDef.w, firstSheetDef.h, kerf, {
         maxSheets: sortedSheets.length,
-        firstCutDirection: 'auto',
+        firstCutDirection: getFirstCutDirection(),
         target
       });
       const globalSheets = (globalCutlistRaw && Array.isArray(globalCutlistRaw.sheets))
@@ -14725,17 +14800,22 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
           calculateWastes(sh, kerf);
           rebuildCutPlanFromLayout(sh);
         });
-        const globalNormalized = summarizeOptimizationResult({
-          sheets: globalSheets,
-          skipped: Math.max(0, Number(globalCutlistRaw.skipped) || 0),
-          searchKey: `global-cutlist-freerect|${globalCutlistRaw.cutlistPass || 'multi'}`,
-          requestedOptimizationMode: profile.requestedMode,
-          resolvedOptimizationMode: profile.resolvedMode,
-          optimizationProfileName: profile.name
-        }, sheetTypes.length);
-        globalNormalized.searchKey = globalNormalized.searchKey || 'global-cutlist-freerect';
-        evaluatedCandidates.push(globalNormalized);
-        bestResult = compareStrict2StageResults(bestResult, globalNormalized);
+        const allGlobalSheetsFeasible = globalSheets.every(
+          sh => validateSheetPhysicalFeasibility(sh, kerf, { requireGuillotinePlan: true }).length === 0
+        );
+        if (allGlobalSheetsFeasible) {
+          const globalNormalized = summarizeOptimizationResult({
+            sheets: globalSheets,
+            skipped: Math.max(0, Number(globalCutlistRaw.skipped) || 0),
+            searchKey: `global-cutlist-freerect|${globalCutlistRaw.cutlistPass || 'multi'}`,
+            requestedOptimizationMode: profile.requestedMode,
+            resolvedOptimizationMode: profile.resolvedMode,
+            optimizationProfileName: profile.name
+          }, sheetTypes.length);
+          globalNormalized.searchKey = globalNormalized.searchKey || 'global-cutlist-freerect';
+          evaluatedCandidates.push(globalNormalized);
+          bestResult = compareStrict2StageResults(bestResult, globalNormalized);
+        }
       }
     }
   } catch (e) {
@@ -14777,7 +14857,7 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
     if (optimizationTimeBudgetReached || provenOptimalEarlyStop) break;
   }
 
-  if (!optimizationTimeBudgetReached && panelSawStrict2Stage && evaluatedCandidates.length > 0 && (allowStrictCompaction || enableStrictLocalSearch || enableStrictClusterRepack)) {
+  if (!optimizationTimeBudgetReached && evaluatedCandidates.length > 0 && (allowStrictCompaction || enableStrictLocalSearch || enableStrictClusterRepack)) {
     const rankedCandidates = evaluatedCandidates.slice().sort((a, b) => {
       const preferred = compareStrict2StageResults(a, b);
       return preferred === a ? -1 : (preferred === b ? 1 : 0);
