@@ -322,3 +322,61 @@ test('tryBuildSlicingCutPlanFromRects preferuje zwarty odpad 400x300 ponad dług
   assert.equal(firstStep.direction, 'vertical', 'Zwarty odpad 400x300 powinien być odcięty przed paskiem 2800x120');
 });
 
+test('regresja ze zrzutu ekranu: 3x Front 11 u dołu dostają poziome cięcie i zachowują 1621x1054 oraz 1176x291 bez zbędnego cięcia odpadów', () => {
+  const { tryBuildSlicingCutPlanFromRects } = loadEngineSandbox();
+  const sheet = {
+    sheetW: 2800,
+    sheetH: 2070,
+    kerfMm: 3,
+    trimMm: 0,
+    rects: [
+      // Pas 1: 9x Blat 58 (220x280)
+      ...Array.from({ length: 9 }, (_, i) => ({ id: `bl${i}`, x: i * 223, y: 0, w: 220, h: 280 })),
+      // Pas 2: 4x Drzwi 26 (320x730)
+      ...Array.from({ length: 4 }, (_, i) => ({ id: `d${i}`, x: i * 323, y: 283, w: 320, h: 730 })),
+      // Pas 2 prawa kolumna: 2x Wypełnienie 52 (1340x300) + 2x Front (230x120)
+      { id: 'w1', x: 1292, y: 283, w: 1340, h: 300 },
+      { id: 'w2', x: 1292, y: 586, w: 1340, h: 300 },
+      { id: 'fr1', x: 1292, y: 889, w: 230, h: 120 },
+      { id: 'fr2', x: 1525, y: 889, w: 230, h: 120 },
+      // Pas 3: 3x Front 11 (390x760)
+      { id: 'f1', x: 0, y: 1016, w: 390, h: 760 },
+      { id: 'f2', x: 393, y: 1016, w: 390, h: 760 },
+      { id: 'f3', x: 786, y: 1016, w: 390, h: 760 },
+    ],
+  };
+
+  const plan = tryBuildSlicingCutPlanFromRects(sheet);
+  assert.ok(plan && Array.isArray(plan.steps) && plan.steps.length > 0);
+
+  // 1. Musi istnieć poziome cięcie na dole 3x Front 11 (y = 1776)
+  const hasBottomHorizontalCut = plan.steps.some(
+    (s) => s.direction === 'horizontal' && Math.abs(s.position - 1776) < 0.5 && s.startMm <= 1 && s.endMm >= 1175,
+  );
+  assert.equal(hasBottomHorizontalCut, true, 'Brakuje poziomego cięcia oddzielającego dół 3x Front 11 (y=1776)');
+
+  // 2. Pionowe cięcia między Front 11 (x=390 i x=783) NIE MOGĄ przecinać dolnego odpadu poniżej y=1776
+  const slashesBottomWaste = plan.steps.some(
+    (s) => s.direction === 'vertical' && (Math.abs(s.position - 390) < 0.5 || Math.abs(s.position - 783) < 0.5) && s.endMm > 1777,
+  );
+  assert.equal(slashesBottomWaste, false, 'Cięcia pionowe między Front 11 nie mogą przecinać dolnego odpadu poniżej y=1776');
+
+  // 3. Żadne poziome cięcie na y=1776 nie może przecinać wielkiej prawej resztki 1621x1054 (x > 1179)
+  const slashesRightRemnant = plan.steps.some(
+    (s) => s.direction === 'horizontal' && Math.abs(s.position - 1776) < 0.5 && s.endMm > 1180,
+  );
+  assert.equal(slashesRightRemnant, false, 'Duża prawa resztka 1621x1054 powinna pozostać nienaruszona');
+
+  // 4. wasteRects z planu cięcia musi zawierać obie faktyczne resztki z pasa 3
+  assert.ok(Array.isArray(plan.wasteRects));
+  assert.ok(
+    plan.wasteRects.some((w) => w.w >= 1620 && w.h >= 1050),
+    `Oczekiwano dużej resztki ~1621x1054 w wasteRects, otrzymano: ${JSON.stringify(plan.wasteRects)}`,
+  );
+  assert.ok(
+    plan.wasteRects.some((w) => w.w >= 1170 && w.w <= 1180 && w.h >= 290 && w.h <= 295),
+    `Oczekiwano dolnej resztki ~1176x291 w wasteRects, otrzymano: ${JSON.stringify(plan.wasteRects)}`,
+  );
+});
+
+

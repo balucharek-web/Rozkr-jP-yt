@@ -4494,6 +4494,22 @@ function rebuildCutPlanFromLayout(sheet, options = {}) {
 
   const plan = tryBuildSlicingCutPlanFromRects(sheet);
   sheet.cutPlan = plan || buildEdgeCutPlanFromRects(sheet);
+  // Synchronizuj prostokąty odpadów z faktycznym drzewem cięć gilotynowych (1:1 z liniami na rysunku)
+  if (plan && Array.isArray(plan.wasteRects) && plan.wasteRects.length >= 0 && sheet.cutPlan.mode === 'layout-slicing') {
+    const usableWidthThreshold = sheet.sheetW > 1500 ? 600 : sheet.sheetW * 0.3;
+    const hasExplicitUsableThreshold = (typeof autoWorkshopThresholds !== 'undefined' && autoWorkshopThresholds)
+      || (Math.max(0, parseFloat(typeof usableWasteMinW !== 'undefined' ? usableWasteMinW : 0) || 0) > 0)
+      || (Math.max(0, parseFloat(typeof usableWasteMinH !== 'undefined' ? usableWasteMinH : 0) || 0) > 0);
+    sheet.wastes = plan.wasteRects
+      .filter(wr => wr && wr.w > 5 && wr.h > 5)
+      .map(wr => {
+        const isBottomWaste = (wr.y + wr.h) >= sheet.sheetH - 1;
+        const usable = hasExplicitUsableThreshold
+          ? isUsableWasteDims(wr.w, wr.h)
+          : ((!isBottomWaste && wr.w >= usableWidthThreshold && wr.h >= 20) || (Math.min(wr.w, wr.h) >= 150 && wr.w * wr.h >= 60000));
+        return { x: wr.x, y: wr.y, w: wr.w, h: wr.h, type: usable ? 'usable' : 'scrap' };
+      });
+  }
   sheet.cutMetrics = buildCutPlanMetrics(sheet.cutPlan);
   // Zapisz nowo zbudowany plan do cache
   storeCutPlanInCache(sheet, sheet.cutPlan);
@@ -4713,6 +4729,27 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
   const startX1U = hasTrim ? sheetWU - trimU : sheetWU;
   const startY1U = hasTrim ? sheetHU - trimU : sheetHU;
 
+  // Oceń użyteczność prostokąta odpadu: krótki bok × pole z ciągłą karą poniżej d_min = 150 mm
+  const MIN_USABLE_REMNANT_MM = 150;
+  const MIN_USABLE_REMNANT_U = toU(MIN_USABLE_REMNANT_MM);
+  const wasteUtilityScore = (gapU, lenU) => {
+    const g = Math.max(0, fromU(gapU));
+    const l = Math.max(0, fromU(lenU));
+    if (g <= 0 || l <= 0) return 0;
+    const shortSide = Math.min(g, l);
+    const usableFactor = Math.min(1, shortSide / MIN_USABLE_REMNANT_MM);
+    return usableFactor * usableFactor * shortSide * g * l;
+  };
+  const wasteRectUtilityScore = (wr) => {
+    const w = Math.max(0, Number(wr && wr.w) || 0);
+    const h = Math.max(0, Number(wr && wr.h) || 0);
+    if (w <= 0 || h <= 0) return 0;
+    const shortSide = Math.min(w, h);
+    const usableFactor = Math.min(1, shortSide / MIN_USABLE_REMNANT_MM);
+    return usableFactor * usableFactor * shortSide * w * h;
+  };
+
+  const runSlicingStrategy = (allowRootOuterPeel) => {
   const steps = [];
   const queue = [{
     x0U: startX0U,
@@ -4764,17 +4801,131 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
     return valid;
   };
 
+  const wasteRects = [];
+  const recordWasteRectU = (wx0U, wy0U, wx1U, wy1U) => {
+    const wwU = Math.max(0, wx1U - wx0U);
+    const whU = Math.max(0, wy1U - wy0U);
+    if (wwU > toU(5) && whU > toU(5)) {
+      wasteRects.push({
+        x: roundDim(fromU(wx0U)),
+        y: roundDim(fromU(wy0U)),
+        w: roundDim(fromU(wwU)),
+        h: roundDim(fromU(whU))
+      });
+    }
+  };
+
   let qi = 0;
   while (qi < queue.length) {
     const node = queue[qi++];
     const { x0U, y0U, x1U, y1U, rs, stage } = node;
-    if (!rs || rs.length <= 1) continue;
+    if (!rs || rs.length === 0) {
+      recordWasteRectU(x0U, y0U, x1U, y1U);
+      continue;
+    }
 
     const minXU = Math.min(...rs.map(r => r.xU));
     const maxXU = Math.max(...rs.map(r => r.xU + r.wU));
     const minYU = Math.min(...rs.map(r => r.yU));
     const maxYU = Math.max(...rs.map(r => r.yU + r.hU));
     const minWasteGapU = Math.max(kerfU + EPSU, toU(5));
+
+    const pushChildIfNeeded = (bx0U, by0U, bx1U, by1U, childRs, nextStage) => {
+      if (!childRs || childRs.length === 0) {
+        recordWasteRectU(bx0U, by0U, bx1U, by1U);
+        return;
+      }
+      if (childRs.length > 1) {
+        queue.push({ x0U: bx0U, y0U: by0U, x1U: bx1U, y1U: by1U, rs: childRs, stage: nextStage });
+        return;
+      }
+      const only = childRs[0];
+      const hasOuterWaste =
+        (only.xU - bx0U) > minWasteGapU ||
+        (bx1U - (only.xU + only.wU)) > minWasteGapU ||
+        (only.yU - by0U) > minWasteGapU ||
+        (by1U - (only.yU + only.hU)) > minWasteGapU;
+      if (hasOuterWaste) {
+        queue.push({ x0U: bx0U, y0U: by0U, x1U: bx1U, y1U: by1U, rs: childRs, stage: nextStage });
+      }
+    };
+
+    const emitWastePeel = (side) => {
+      const boxWU = Math.max(0, x1U - x0U);
+      const boxHU = Math.max(0, y1U - y0U);
+      if (side === 'left') {
+        const gapU = Math.max(0, minXU - x0U);
+        const kerfGapU = Math.min(kerfU, gapU);
+        const posU = Math.max(x0U, minXU - kerfGapU);
+        steps.push({
+          stage, direction: 'vertical', cutSide: 'near', isWasteCut: true,
+          position: roundDim(fromU(posU)), lengthMm: roundDim(fromU(boxHU)),
+          startMm: roundDim(fromU(y0U)), endMm: roundDim(fromU(y1U)),
+          panelW: roundDim(fromU(boxWU)), panelH: roundDim(fromU(boxHU)),
+          cutSizeMm: roundDim(fromU(Math.max(0, posU - x0U))),
+          remnantSizeMm: roundDim(fromU(Math.max(0, x1U - minXU)))
+        });
+        recordWasteRectU(x0U, y0U, posU, y1U);
+        pushChildIfNeeded(minXU, y0U, x1U, y1U, rs, stage + 1);
+      } else if (side === 'right') {
+        const gapU = Math.max(0, x1U - maxXU);
+        const kerfGapU = Math.min(kerfU, gapU);
+        steps.push({
+          stage, direction: 'vertical', cutSide: 'far', isWasteCut: true,
+          position: roundDim(fromU(maxXU)), lengthMm: roundDim(fromU(boxHU)),
+          startMm: roundDim(fromU(y0U)), endMm: roundDim(fromU(y1U)),
+          panelW: roundDim(fromU(boxWU)), panelH: roundDim(fromU(boxHU)),
+          cutSizeMm: roundDim(fromU(Math.max(0, x1U - (maxXU + kerfGapU)))),
+          remnantSizeMm: roundDim(fromU(Math.max(0, maxXU - x0U)))
+        });
+        recordWasteRectU(maxXU + kerfGapU, y0U, x1U, y1U);
+        pushChildIfNeeded(x0U, y0U, maxXU, y1U, rs, stage + 1);
+      } else if (side === 'top') {
+        const gapU = Math.max(0, minYU - y0U);
+        const kerfGapU = Math.min(kerfU, gapU);
+        const posU = Math.max(y0U, minYU - kerfGapU);
+        steps.push({
+          stage, direction: 'horizontal', cutSide: 'near', isWasteCut: true,
+          position: roundDim(fromU(posU)), lengthMm: roundDim(fromU(boxWU)),
+          startMm: roundDim(fromU(x0U)), endMm: roundDim(fromU(x1U)),
+          panelW: roundDim(fromU(boxWU)), panelH: roundDim(fromU(boxHU)),
+          cutSizeMm: roundDim(fromU(Math.max(0, posU - y0U))),
+          remnantSizeMm: roundDim(fromU(Math.max(0, y1U - minYU)))
+        });
+        recordWasteRectU(x0U, y0U, x1U, posU);
+        pushChildIfNeeded(x0U, minYU, x1U, y1U, rs, stage + 1);
+      } else {
+        const gapU = Math.max(0, y1U - maxYU);
+        const kerfGapU = Math.min(kerfU, gapU);
+        steps.push({
+          stage, direction: 'horizontal', cutSide: 'far', isWasteCut: true,
+          position: roundDim(fromU(maxYU)), lengthMm: roundDim(fromU(boxWU)),
+          startMm: roundDim(fromU(x0U)), endMm: roundDim(fromU(x1U)),
+          panelW: roundDim(fromU(boxWU)), panelH: roundDim(fromU(boxHU)),
+          cutSizeMm: roundDim(fromU(Math.max(0, y1U - (maxYU + kerfGapU)))),
+          remnantSizeMm: roundDim(fromU(Math.max(0, maxYU - y0U)))
+        });
+        recordWasteRectU(x0U, maxYU + kerfGapU, x1U, y1U);
+        pushChildIfNeeded(x0U, y0U, x1U, maxYU, rs, stage + 1);
+      }
+    };
+
+    // Pojedyncza formatka w prostokącie: NIGDY nie gubimy cięcia odcinającego odpad przy krawędzi
+    if (rs.length === 1) {
+      const boxWU = Math.max(0, x1U - x0U);
+      const boxHU = Math.max(0, y1U - y0U);
+      const edgeWastes = [
+        { side: 'left', gapU: Math.max(0, minXU - x0U), lenU: boxHU },
+        { side: 'right', gapU: Math.max(0, x1U - maxXU), lenU: boxHU },
+        { side: 'top', gapU: Math.max(0, minYU - y0U), lenU: boxWU },
+        { side: 'bottom', gapU: Math.max(0, y1U - maxYU), lenU: boxWU }
+      ].filter(w => w.gapU > minWasteGapU);
+      if (edgeWastes.length > 0) {
+        edgeWastes.sort((a, b) => wasteUtilityScore(b.gapU, b.lenU) - wasteUtilityScore(a.gapU, a.lenU));
+        emitWastePeel(edgeWastes[0].side);
+      }
+      continue;
+    }
 
     const vertCands = collectValidPositions('vertical', x0U, y0U, x1U, y1U, rs);
     const horzCands = collectValidPositions('horizontal', x0U, y0U, x1U, y1U, rs);
@@ -4811,21 +4962,10 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
     const hasLeadingWaste = leadingWasteGapU > minWasteGapU;
     const hasTrailingWaste = trailingWasteGapU > minWasteGapU;
 
-    // Oceń użyteczność prostokąta odpadu: krótki bok × pole z ciągłą karą poniżej d_min = 150 mm
-    // (promuje zwarte, użytkowe resztki jak 400×300 zamiast długich wąskich pasków jak 2800×120)
-    const MIN_USABLE_REMNANT_MM = 150;
-    const wasteUtilityScore = (gapU, lenU) => {
-      const g = Math.max(0, fromU(gapU));
-      const l = Math.max(0, fromU(lenU));
-      if (g <= 0 || l <= 0) return 0;
-      const shortSide = Math.min(g, l);
-      const usableFactor = Math.min(1, shortSide / MIN_USABLE_REMNANT_MM);
-      return usableFactor * usableFactor * shortSide * g * l;
-    };
-
-    // Jeśli na osi PROSTOPADŁEJ do wybranego kierunku istnieje czysty pełny pas odpadu przy krawędzi
-    // i jest on bardziej użyteczny niż odpad w osi chosenDir, oddziel go NAJPIERW pojedynczym cięciem,
-    // aby kolejne cięcia nie przecinały tej resztki na paski (a wąskie obrzyny nie psuły numeracji S1).
+    // Jeśli na osi PROSTOPADŁEJ do wybranego kierunku istnieje czysty pełny pas odpadu przy krawędzi:
+    // (a) gdy jest bardziej użyteczny niż odpad w osi chosenDir — oddziel go NAJPIERW pojedynczym cięciem,
+    // (b) gdy OBIE osie mają pełny użytkowy odpad (>= 150 mm) — oddziel NAJPIERW większy odpad w osi chosenDir,
+    //     aby późniejsze cięcia wewnętrzne nie pocięły prostopadłej resztki i nie zgubiły cięcia krawędziowego.
     const crossMinR = chosenDir === 'vertical' ? minYU : minXU;
     const crossMaxR = chosenDir === 'vertical' ? maxYU : maxXU;
     const crossLeadingGapU = Math.max(0, crossMinR - crossStartU);
@@ -4843,53 +4983,29 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
     );
 
     if ((hasCrossLeadingWaste || hasCrossTrailingWaste) && crossMaxWasteScore > chosenMaxWasteScore + 1e-6) {
-      const perpDir = chosenDir === 'vertical' ? 'horizontal' : 'vertical';
-      const currPanelSpanPerpU = Math.max(0, crossEndU - crossStartU);
       const peelLeading = hasCrossLeadingWaste && (!hasCrossTrailingWaste || crossLeadingGapU <= crossTrailingGapU);
+      const side = chosenDir === 'vertical'
+        ? (peelLeading ? 'top' : 'bottom')
+        : (peelLeading ? 'left' : 'right');
+      emitWastePeel(side);
+      continue;
+    }
 
-      if (peelLeading) {
-        const kerfGapU = Math.min(kerfU, crossLeadingGapU);
-        const posU = Math.max(crossStartU, crossMinR - kerfGapU);
-        steps.push({
-          stage,
-          direction: perpDir,
-          cutSide: 'near',
-          isWasteCut: true,
-          position: roundDim(fromU(posU)),
-          lengthMm: roundDim(fromU(cutLenPerpU)),
-          startMm: roundDim(fromU(cutStartU)),
-          endMm: roundDim(fromU(cutEndU)),
-          panelW: roundDim(fromU(perpDir === 'vertical' ? currPanelSpanPerpU : cutLenPerpU)),
-          panelH: roundDim(fromU(perpDir === 'vertical' ? cutLenPerpU : currPanelSpanPerpU)),
-          cutSizeMm: roundDim(fromU(Math.max(0, posU - crossStartU))),
-          remnantSizeMm: roundDim(fromU(Math.max(0, crossEndU - crossMinR)))
-        });
-        queue.push(perpDir === 'vertical'
-          ? { x0U: crossMinR, y0U: cutStartU, x1U: crossEndU, y1U: cutEndU, rs, stage: stage + 1 }
-          : { x0U: cutStartU, y0U: crossMinR, x1U: cutEndU, y1U: crossEndU, rs, stage: stage + 1 }
-        );
-      } else {
-        const kerfGapU = Math.min(kerfU, crossTrailingGapU);
-        const posU = crossMaxR;
-        steps.push({
-          stage,
-          direction: perpDir,
-          cutSide: 'far',
-          isWasteCut: true,
-          position: roundDim(fromU(posU)),
-          lengthMm: roundDim(fromU(cutLenPerpU)),
-          startMm: roundDim(fromU(cutStartU)),
-          endMm: roundDim(fromU(cutEndU)),
-          panelW: roundDim(fromU(perpDir === 'vertical' ? currPanelSpanPerpU : cutLenPerpU)),
-          panelH: roundDim(fromU(perpDir === 'vertical' ? cutLenPerpU : currPanelSpanPerpU)),
-          cutSizeMm: roundDim(fromU(Math.max(0, crossEndU - (crossMaxR + kerfGapU)))),
-          remnantSizeMm: roundDim(fromU(Math.max(0, crossMaxR - crossStartU)))
-        });
-        queue.push(perpDir === 'vertical'
-          ? { x0U: crossStartU, y0U: cutStartU, x1U: crossMaxR, y1U: cutEndU, rs, stage: stage + 1 }
-          : { x0U: cutStartU, y0U: crossStartU, x1U: cutEndU, y1U: crossMaxR, rs, stage: stage + 1 }
-        );
-      }
+    const crossHasUsableWaste =
+      (hasCrossLeadingWaste && Math.min(crossLeadingGapU, cutLenPerpU) >= MIN_USABLE_REMNANT_U) ||
+      (hasCrossTrailingWaste && Math.min(crossTrailingGapU, cutLenPerpU) >= MIN_USABLE_REMNANT_U);
+    const chosenHasUsableWaste =
+      (hasLeadingWaste && Math.min(leadingWasteGapU, crossLenU) >= MIN_USABLE_REMNANT_U) ||
+      (hasTrailingWaste && Math.min(trailingWasteGapU, crossLenU) >= MIN_USABLE_REMNANT_U);
+
+    if ((allowRootOuterPeel || stage > 1) && crossHasUsableWaste && chosenHasUsableWaste && (hasLeadingWaste || hasTrailingWaste)) {
+      const leadScore = hasLeadingWaste ? wasteUtilityScore(leadingWasteGapU, crossLenU) : -1;
+      const trailScore = hasTrailingWaste ? wasteUtilityScore(trailingWasteGapU, crossLenU) : -1;
+      const peelLead = leadScore > trailScore;
+      const side = chosenDir === 'vertical'
+        ? (peelLead ? 'left' : 'right')
+        : (peelLead ? 'top' : 'bottom');
+      emitWastePeel(side);
       continue;
     }
 
@@ -4925,6 +5041,8 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
           cutSizeMm: roundDim(fromU(Math.max(0, currEndU - (maxBoundR + kerfGapU)))),
           remnantSizeMm: roundDim(fromU(Math.max(0, maxBoundR - cutStartU)))
         });
+        if (chosenDir === 'vertical') recordWasteRectU(maxBoundR + kerfGapU, crossStartU, currEndU, crossEndU);
+        else recordWasteRectU(crossStartU, maxBoundR + kerfGapU, crossEndU, currEndU);
         emittedInNode++;
         currEndU = maxBoundR;
       }
@@ -4956,11 +5074,10 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
         });
         emittedInNode++;
 
-        if (farRs.length > 1) {
-          queue.push(chosenDir === 'vertical'
-            ? { x0U: farPieceStartU, y0U: crossStartU, x1U: currEndU, y1U: crossEndU, rs: farRs, stage: stage + 1 }
-            : { x0U: crossStartU, y0U: farPieceStartU, x1U: crossEndU, y1U: currEndU, rs: farRs, stage: stage + 1 }
-          );
+        if (chosenDir === 'vertical') {
+          pushChildIfNeeded(farPieceStartU, crossStartU, currEndU, crossEndU, farRs, stage + 1);
+        } else {
+          pushChildIfNeeded(crossStartU, farPieceStartU, crossEndU, currEndU, farRs, stage + 1);
         }
 
         currEndU = nearPieceEndU;
@@ -4986,17 +5103,18 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
           cutSizeMm: roundDim(fromU(Math.max(0, currEndU - minBoundR))),
           remnantSizeMm: roundDim(fromU(Math.max(0, cutPosU - cutStartU)))
         });
+        if (chosenDir === 'vertical') recordWasteRectU(cutStartU, crossStartU, cutPosU, crossEndU);
+        else recordWasteRectU(crossStartU, cutStartU, crossEndU, cutPosU);
         emittedInNode++;
       }
 
       if (emittedInNode === 0) return null;
 
-      if (currRs.length > 1) {
-        const firstBoxStartU = hasLeadingWaste ? minBoundR : cutStartU;
-        queue.push(chosenDir === 'vertical'
-          ? { x0U: firstBoxStartU, y0U: crossStartU, x1U: currEndU, y1U: crossEndU, rs: currRs, stage: stage + 1 }
-          : { x0U: crossStartU, y0U: firstBoxStartU, x1U: crossEndU, y1U: currEndU, rs: currRs, stage: stage + 1 }
-        );
+      const firstBoxStartU = hasLeadingWaste ? minBoundR : cutStartU;
+      if (chosenDir === 'vertical') {
+        pushChildIfNeeded(firstBoxStartU, crossStartU, currEndU, crossEndU, currRs, stage + 1);
+      } else {
+        pushChildIfNeeded(crossStartU, firstBoxStartU, crossEndU, currEndU, currRs, stage + 1);
       }
     } else {
       let currStartU = cutStartU;
@@ -5046,6 +5164,8 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
           cutSizeMm: roundDim(fromU(Math.max(0, cutPosU - currStartU))),
           remnantSizeMm: roundDim(fromU(Math.max(0, cutEndU - minBoundR)))
         });
+        if (chosenDir === 'vertical') recordWasteRectU(currStartU, crossStartU, cutPosU, crossEndU);
+        else recordWasteRectU(crossStartU, currStartU, crossEndU, cutPosU);
         emittedInNode++;
         currStartU = minBoundR;
       }
@@ -5077,11 +5197,10 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
         });
         emittedInNode++;
 
-        if (nearRs.length > 1) {
-          queue.push(chosenDir === 'vertical'
-            ? { x0U: currStartU, y0U: crossStartU, x1U: posU, y1U: crossEndU, rs: nearRs, stage: stage + 1 }
-            : { x0U: crossStartU, y0U: currStartU, x1U: crossEndU, y1U: posU, rs: nearRs, stage: stage + 1 }
-          );
+        if (chosenDir === 'vertical') {
+          pushChildIfNeeded(currStartU, crossStartU, posU, crossEndU, nearRs, stage + 1);
+        } else {
+          pushChildIfNeeded(crossStartU, currStartU, crossEndU, posU, nearRs, stage + 1);
         }
 
         currStartU = nextStartU;
@@ -5128,17 +5247,18 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
           cutSizeMm: roundDim(fromU(Math.max(0, maxBoundR - currStartU))),
           remnantSizeMm: roundDim(fromU(Math.max(0, cutEndU - (maxBoundR + kerfGapU))))
         });
+        if (chosenDir === 'vertical') recordWasteRectU(maxBoundR + kerfGapU, crossStartU, cutEndU, crossEndU);
+        else recordWasteRectU(crossStartU, maxBoundR + kerfGapU, crossEndU, cutEndU);
         emittedInNode++;
       }
 
       if (emittedInNode === 0) return null;
 
-      if (currRs.length > 1) {
-        const lastBoxEndU = (hasTrailingWaste && !deferTrailingWaste) ? maxBoundR : cutEndU;
-        queue.push(chosenDir === 'vertical'
-          ? { x0U: currStartU, y0U: crossStartU, x1U: lastBoxEndU, y1U: crossEndU, rs: currRs, stage: stage + 1 }
-          : { x0U: crossStartU, y0U: currStartU, x1U: crossEndU, y1U: lastBoxEndU, rs: currRs, stage: stage + 1 }
-        );
+      const lastBoxEndU = (hasTrailingWaste && !deferTrailingWaste) ? maxBoundR : cutEndU;
+      if (chosenDir === 'vertical') {
+        pushChildIfNeeded(currStartU, crossStartU, lastBoxEndU, crossEndU, currRs, stage + 1);
+      } else {
+        pushChildIfNeeded(crossStartU, currStartU, crossEndU, lastBoxEndU, currRs, stage + 1);
       }
     }
   }
@@ -5148,7 +5268,36 @@ function tryBuildSlicingCutPlanFromRects(sheet) {
   // Normalizujemy tak aby minimalny etap cięcia użytkowego = 1 (S0 zostaje jako obrzynanie)
   const minStage = Math.min(...steps.map(s => s.stage || 1));
   if (minStage !== 1) for (const s of steps) s.stage = Math.max(1, (s.stage || 1) - minStage + 1);
-  return { mode: 'layout-slicing', firstStage: null, steps: trimSteps.concat(steps) };
+  return { mode: 'layout-slicing', firstStage: null, steps: trimSteps.concat(steps), wasteRects };
+  };
+
+  // Inteligentny wybór najlepszego drzewa cięć gilotynowych:
+  // porównaj 'strip-first' (zachowuje wielkie narożne resztki w pasach) vs 'peel-first'
+  // (odcina odpady krawędziowe całej płyty na początku) po łącznej użyteczności resztek,
+  // następnie po długości cięć i liczbie etapów.
+  const evaluatePlan = (plan) => {
+    if (!plan || !Array.isArray(plan.steps) || plan.steps.length === 0) return null;
+    const totalUtility = (plan.wasteRects || []).reduce((sum, wr) => sum + wasteRectUtilityScore(wr), 0);
+    const maxSingleUtility = (plan.wasteRects || []).reduce((mx, wr) => Math.max(mx, wasteRectUtilityScore(wr)), 0);
+    const totalCutLen = plan.steps.reduce((sum, s) => sum + (Number(s.lengthMm) || 0), 0);
+    const maxStage = plan.steps.reduce((mx, s) => Math.max(mx, Number(s.stage) || 1), 1);
+    return { plan, totalUtility, maxSingleUtility, totalCutLen, maxStage };
+  };
+
+  const stripFirstEval = evaluatePlan(runSlicingStrategy(false));
+  const peelFirstEval = evaluatePlan(runSlicingStrategy(true));
+  if (!stripFirstEval) return peelFirstEval ? peelFirstEval.plan : null;
+  if (!peelFirstEval) return stripFirstEval.plan;
+
+  const utilTol = Math.max(1, stripFirstEval.totalUtility, peelFirstEval.totalUtility) * 0.01;
+  if (peelFirstEval.totalUtility > stripFirstEval.totalUtility + utilTol) return peelFirstEval.plan;
+  if (stripFirstEval.totalUtility > peelFirstEval.totalUtility + utilTol) return stripFirstEval.plan;
+  if (peelFirstEval.maxSingleUtility > stripFirstEval.maxSingleUtility + utilTol) return peelFirstEval.plan;
+  if (stripFirstEval.maxSingleUtility > peelFirstEval.maxSingleUtility + utilTol) return stripFirstEval.plan;
+  if (peelFirstEval.totalCutLen + 1 < stripFirstEval.totalCutLen) return peelFirstEval.plan;
+  if (stripFirstEval.totalCutLen + 1 < peelFirstEval.totalCutLen) return stripFirstEval.plan;
+  if (peelFirstEval.maxStage < stripFirstEval.maxStage) return peelFirstEval.plan;
+  return stripFirstEval.plan;
 }
 
 function buildEdgeCutPlanFromRects(sheet) {
