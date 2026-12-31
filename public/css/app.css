@@ -5,7 +5,7 @@
   --leroy-green:#78be20;
 }
 *{box-sizing:border-box;margin:0;padding:0}
-html,body{height:100%;min-height:100%}
+html,body{min-height:100%}
   body{
     font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,"Helvetica Neue",Arial;
     background:var(--bg);color:#0f172a;line-height:1.4;
@@ -14,13 +14,14 @@ html,body{height:100%;min-height:100%}
     display:flex;
     flex-direction:column;
     width:100%;
-    overflow-x:hidden;
+    overflow-x:clip;
   }
 #root{
   display:flex;
   flex-direction:column;
-  flex:1 1 auto;
-  min-height:100%;
+  flex:1 0 auto;
+  min-height:100vh;
+  min-height:100dvh;
   width:100%;
 }
   .legend-row{display:flex;flex-wrap:wrap;gap:10px 12px;align-items:center}
@@ -72,14 +73,13 @@ svg text{
   .header h1{font-size:20px;font-weight:600;line-height:1.2}
   .header-subtitle{font-size:13px;opacity:0.9;margin-top:3px;line-height:1.25}
   .container {
-    flex:1 1 auto;
+    flex:1 0 auto;
     width: 100%;
     max-width: none;
-    min-height: 0;
     margin: 0;
     padding: 16px 16px 16px 12px;
     display: grid;
-    align-items: stretch;
+    align-items: start;
     grid-template-columns: 1fr;
     gap: 16px;
   }
@@ -286,9 +286,9 @@ input[type="number"], input[type="text"], select{width:100%;padding:8px 12px;bor
 .panel-summary-card #skippedList,
 .panel-summary-card #efficiencyList{font-size:11px !important;line-height:1.25}
 @media(min-width: 1200px) {
-  body { overflow:hidden; }
-  #root { height:100%; overflow:hidden; }
-  .container { overflow:hidden; }
+  html, body { height:100%; overflow:hidden; }
+  #root { height:100%; flex:1 1 auto; min-height:0; overflow:hidden; }
+  .container { flex:1 1 auto; min-height:0; align-items:stretch; overflow:hidden; }
   .panel-right {
     display:grid;
     grid-template-columns:minmax(0, 1fr) clamp(290px, 21vw, 360px);
@@ -305,6 +305,25 @@ input[type="number"], input[type="text"], select{width:100%;padding:8px 12px;bor
   .preview-card-header-top{flex:0 0 auto;justify-content:flex-start}
   .sheet-tabs-wrap{flex:1 1 auto;justify-content:flex-end;width:auto}
   .sheet-tabs{justify-content:flex-end}
+}
+@media(max-width: 1199px) {
+  html, body { height:auto; overflow-y:auto; overflow-x:clip; }
+  #root { height:auto; flex:1 0 auto; overflow:visible; }
+  .container { flex:1 0 auto; height:auto; min-height:auto; align-items:start; overflow:visible; }
+  .panel-left,
+  .panel-right,
+  .panel-right-sidebar,
+  .panel-sheet-management-card,
+  .panel-item-entry-card,
+  .panel-preview-card,
+  .panel-cut-sidebar {
+    height:auto;
+    max-height:none;
+    min-height:auto;
+    overflow:visible;
+  }
+  .panel-preview-card .card-content { flex:0 0 auto; height:auto; overflow:visible; }
+  .panel-preview-card .canvas-container { flex:0 0 auto; }
 }
 .panel-left {
   max-width:none;
@@ -1460,6 +1479,7 @@ body.printing #printArea { display: block; }
     padding:6px;
     height:min(56dvh, 380px);
     min-height:240px;
+    flex:0 0 auto;
   }
   #mainSvg{
     touch-action:pan-y;
