@@ -199,6 +199,21 @@ function getJsPdfConstructor() {
   return window.jspdf.jsPDF;
 }
 
+const DEFAULT_OPTIMIZATION_SCORE_WEIGHTS = Object.freeze({
+  usableBonus: 1.45,
+  scrapPenalty: 1.9,
+  tailPenalty: 1.4,
+  weakestPenalty: 1.15,
+  concentrationBonus: 0.62,
+  cutLengthPenalty: 0.25,
+  stepsPenalty: 0.3,
+  setupsPenalty: 0.46,
+  directionChangesPenalty: 0.42,
+  seriesBonus: 0.16,
+  varietyPenalty: 0.22,
+  utilizationBonus: 0.55
+});
+
 const OPTIMIZATION_PROFILE_PRESETS = Object.freeze({
   fast: Object.freeze({
     name: 'fast',
@@ -217,20 +232,7 @@ const OPTIMIZATION_PROFILE_PRESETS = Object.freeze({
     localSearchRoundsLarge: 0,
     clusterOnlyRoundsSmall: 0,
     clusterOnlyRoundsLarge: 0,
-    scoreWeights: Object.freeze({
-      usableBonus: 1.15,
-      scrapPenalty: 1.55,
-      tailPenalty: 1.05,
-      weakestPenalty: 0.85,
-      concentrationBonus: 0.4,
-      cutLengthPenalty: 0.18,
-      stepsPenalty: 0.22,
-      setupsPenalty: 0.34,
-      directionChangesPenalty: 0.26,
-      seriesBonus: 0.09,
-      varietyPenalty: 0.16,
-      utilizationBonus: 0.45
-    })
+    scoreWeights: DEFAULT_OPTIMIZATION_SCORE_WEIGHTS
   }),
   standard: Object.freeze({
     name: 'standard',
@@ -249,20 +251,7 @@ const OPTIMIZATION_PROFILE_PRESETS = Object.freeze({
     localSearchRoundsLarge: 2,
     clusterOnlyRoundsSmall: 1,
     clusterOnlyRoundsLarge: 1,
-    scoreWeights: Object.freeze({
-      usableBonus: 1.45,
-      scrapPenalty: 1.9,
-      tailPenalty: 1.4,
-      weakestPenalty: 1.15,
-      concentrationBonus: 0.62,
-      cutLengthPenalty: 0.25,
-      stepsPenalty: 0.3,
-      setupsPenalty: 0.46,
-      directionChangesPenalty: 0.42,
-      seriesBonus: 0.16,
-      varietyPenalty: 0.22,
-      utilizationBonus: 0.55
-    })
+    scoreWeights: DEFAULT_OPTIMIZATION_SCORE_WEIGHTS
   }),
   deep: Object.freeze({
     name: 'deep',
@@ -281,20 +270,7 @@ const OPTIMIZATION_PROFILE_PRESETS = Object.freeze({
     localSearchRoundsLarge: 3,
     clusterOnlyRoundsSmall: 3,
     clusterOnlyRoundsLarge: 2,
-    scoreWeights: Object.freeze({
-      usableBonus: 1.65,
-      scrapPenalty: 2.1,
-      tailPenalty: 1.7,
-      weakestPenalty: 1.38,
-      concentrationBonus: 0.82,
-      cutLengthPenalty: 0.3,
-      stepsPenalty: 0.36,
-      setupsPenalty: 0.56,
-      directionChangesPenalty: 0.52,
-      seriesBonus: 0.19,
-      varietyPenalty: 0.28,
-      utilizationBonus: 0.65
-    })
+    scoreWeights: DEFAULT_OPTIMIZATION_SCORE_WEIGHTS
   })
 });
 const OPTIMIZATION_MODES = Object.freeze(['auto', 'fast', 'standard', 'deep']);
@@ -3007,7 +2983,7 @@ function setActiveOptimizationProfile(profile) {
 }
 
 function getActiveOptimizationScoreWeights() {
-  return (activeOptimizationProfile && activeOptimizationProfile.scoreWeights) || OPTIMIZATION_PROFILE_PRESETS.standard.scoreWeights;
+  return DEFAULT_OPTIMIZATION_SCORE_WEIGHTS;
 }
 
 function getOptimizationTargetScoreAdjustments(target = optimizationTarget) {
@@ -6561,178 +6537,194 @@ function compareStrict2StageResults(a, b) {
   const lenA = a.totalCutLengthMm || 0;
   const lenB = b.totalCutLengthMm || 0;
 
-  const preferLower = (valueA, valueB) => valueB !== valueA ? ((valueB < valueA) ? b : a) : null;
-  const preferHigher = (valueA, valueB) => valueB !== valueA ? ((valueB > valueA) ? b : a) : null;
+  const EPS_COUNT = 0.5;
+  const EPS_AREA = 100.0; // 1 cm²
+  const EPS_LEN = 1.0;    // 1 mm
+  const EPS_SCORE = 0.01;
+
+  const preferLower = (valueA, valueB, eps = 0) => {
+    if (valueA === valueB) return null;
+    if (!Number.isFinite(valueA) || !Number.isFinite(valueB)) return (valueB < valueA) ? b : a;
+    if (Math.abs(valueB - valueA) <= eps) return null;
+    return (valueB < valueA) ? b : a;
+  };
+  const preferHigher = (valueA, valueB, eps = 0) => {
+    if (valueA === valueB) return null;
+    if (!Number.isFinite(valueA) || !Number.isFinite(valueB)) return (valueB > valueA) ? b : a;
+    if (Math.abs(valueB - valueA) <= eps) return null;
+    return (valueB > valueA) ? b : a;
+  };
 
   if (target === 'sheets') {
-    const targetWinner = preferLower(sheetsA, sheetsB)
-      || preferHigher(firstSheetUsedA, firstSheetUsedB)
-      || preferHigher(firstSheetCountA, firstSheetCountB)
-      || preferHigher(firstSheetFillA, firstSheetFillB)
-      || preferHigher(closedSheetsA, closedSheetsB)
-      || preferLower(scrapA, scrapB)
-      || preferLower(wasteA, wasteB)
-      || preferHigher(largestSingleRemnantAreaA, largestSingleRemnantAreaB)
-      || preferHigher(remnantA, remnantB)
-      || preferLower(fragmentationA, fragmentationB)
-      || preferLower(spreadA, spreadB)
-      || preferLower(underfillA, underfillB)
-      || preferLower(tailFillA, tailFillB)
-      || preferLower(setupsA, setupsB)
-      || preferLower(directionA, directionB)
-      || preferLower(stepsA, stepsB)
-      || preferLower(lenA, lenB)
-      || preferLower(panelSawA, panelSawB)
-      || preferHigher(strictCountA, strictCountB)
-      || preferLower(nonStrictA, nonStrictB)
-      || preferHigher(concentrationA, concentrationB);
+    const targetWinner = preferLower(sheetsA, sheetsB, EPS_COUNT)
+      || preferHigher(firstSheetUsedA, firstSheetUsedB, EPS_AREA)
+      || preferHigher(firstSheetCountA, firstSheetCountB, EPS_COUNT)
+      || preferHigher(firstSheetFillA, firstSheetFillB, EPS_SCORE)
+      || preferHigher(closedSheetsA, closedSheetsB, EPS_COUNT)
+      || preferLower(scrapA, scrapB, EPS_AREA)
+      || preferLower(wasteA, wasteB, EPS_AREA)
+      || preferHigher(largestSingleRemnantAreaA, largestSingleRemnantAreaB, EPS_AREA)
+      || preferHigher(remnantA, remnantB, EPS_SCORE)
+      || preferLower(fragmentationA, fragmentationB, EPS_SCORE)
+      || preferLower(spreadA, spreadB, EPS_SCORE)
+      || preferLower(underfillA, underfillB, EPS_SCORE)
+      || preferLower(tailFillA, tailFillB, EPS_SCORE)
+      || preferLower(setupsA, setupsB, EPS_COUNT)
+      || preferLower(directionA, directionB, EPS_COUNT)
+      || preferLower(stepsA, stepsB, EPS_COUNT)
+      || preferLower(lenA, lenB, EPS_LEN)
+      || preferLower(panelSawA, panelSawB, EPS_SCORE)
+      || preferHigher(strictCountA, strictCountB, EPS_COUNT)
+      || preferLower(nonStrictA, nonStrictB, EPS_COUNT)
+      || preferHigher(concentrationA, concentrationB, EPS_SCORE);
     if (targetWinner) return targetWinner;
   }
 
   if (target === 'production') {
-    const targetWinner = preferLower(sheetsA, sheetsB)
-      || preferLower(panelSawA, panelSawB)
-      || preferHigher(strictCountA, strictCountB)
-      || preferLower(nonStrictA, nonStrictB)
-      || preferLower(stripMixA, stripMixB)
-      || preferLower(familySplitA, familySplitB)
-      || preferHigher(familyCohesionA, familyCohesionB)
-      || preferLower(sharedBandFragmentA, sharedBandFragmentB)
-      || preferHigher(sharedBandMergeA, sharedBandMergeB)
-      || preferLower(adjacentCutLineFragmentA, adjacentCutLineFragmentB)
-      || preferHigher(adjacentCutLineMergeA, adjacentCutLineMergeB)
-      || preferLower(largeIsolationA, largeIsolationB)
-      || preferHigher(largeBandShareA, largeBandShareB)
-      || preferLower(orientationMixA, orientationMixB)
-      || preferHigher(stripPurityA, stripPurityB)
-      || preferLower(smallIntrusionA, smallIntrusionB)
-      || preferLower(smallScatterA, smallScatterB)
-      || preferHigher(smallEdgeBandA, smallEdgeBandB)
-      || preferLower(varietyA, varietyB)
-      || preferHigher(seriesA, seriesB)
-      || preferLower(setupsA, setupsB)
-      || preferLower(directionA, directionB)
-      || preferLower(stepsA, stepsB)
-      || preferLower(lenA, lenB)
-      || preferLower(spreadA, spreadB)
-      || preferLower(fragmentationA, fragmentationB)
-      || preferLower(underfillA, underfillB)
-      || preferLower(tailFillA, tailFillB)
-      || preferHigher(largestSingleRemnantShortA, largestSingleRemnantShortB)
-      || preferHigher(largestSingleRemnantAreaA, largestSingleRemnantAreaB)
-      || preferHigher(closedSheetsA, closedSheetsB)
-      || preferHigher(firstSheetFillA, firstSheetFillB)
-      || preferHigher(firstSheetCountA, firstSheetCountB)
-      || preferHigher(firstSheetUsedA, firstSheetUsedB)
-      || preferLower(scrapA, scrapB)
-      || preferLower(wasteA, wasteB)
-      || preferLower(tailA, tailB)
-      || preferLower(weakestA, weakestB)
-      || preferHigher(concentrationA, concentrationB)
-      || preferHigher(remnantA, remnantB);
+    const targetWinner = preferLower(sheetsA, sheetsB, EPS_COUNT)
+      || preferLower(panelSawA, panelSawB, EPS_SCORE)
+      || preferHigher(strictCountA, strictCountB, EPS_COUNT)
+      || preferLower(nonStrictA, nonStrictB, EPS_COUNT)
+      || preferLower(stripMixA, stripMixB, EPS_SCORE)
+      || preferLower(familySplitA, familySplitB, EPS_SCORE)
+      || preferHigher(familyCohesionA, familyCohesionB, EPS_SCORE)
+      || preferLower(sharedBandFragmentA, sharedBandFragmentB, EPS_SCORE)
+      || preferHigher(sharedBandMergeA, sharedBandMergeB, EPS_SCORE)
+      || preferLower(adjacentCutLineFragmentA, adjacentCutLineFragmentB, EPS_SCORE)
+      || preferHigher(adjacentCutLineMergeA, adjacentCutLineMergeB, EPS_SCORE)
+      || preferLower(largeIsolationA, largeIsolationB, EPS_SCORE)
+      || preferHigher(largeBandShareA, largeBandShareB, EPS_SCORE)
+      || preferLower(orientationMixA, orientationMixB, EPS_SCORE)
+      || preferHigher(stripPurityA, stripPurityB, EPS_SCORE)
+      || preferLower(smallIntrusionA, smallIntrusionB, EPS_SCORE)
+      || preferLower(smallScatterA, smallScatterB, EPS_SCORE)
+      || preferHigher(smallEdgeBandA, smallEdgeBandB, EPS_SCORE)
+      || preferLower(varietyA, varietyB, EPS_SCORE)
+      || preferHigher(seriesA, seriesB, EPS_SCORE)
+      || preferLower(setupsA, setupsB, EPS_COUNT)
+      || preferLower(directionA, directionB, EPS_COUNT)
+      || preferLower(stepsA, stepsB, EPS_COUNT)
+      || preferLower(lenA, lenB, EPS_LEN)
+      || preferLower(scrapA, scrapB, EPS_AREA)
+      || preferLower(wasteA, wasteB, EPS_AREA)
+      || preferLower(spreadA, spreadB, EPS_SCORE)
+      || preferLower(fragmentationA, fragmentationB, EPS_SCORE)
+      || preferLower(underfillA, underfillB, EPS_SCORE)
+      || preferLower(tailFillA, tailFillB, EPS_SCORE)
+      || preferHigher(largestSingleRemnantShortA, largestSingleRemnantShortB, EPS_LEN)
+      || preferHigher(largestSingleRemnantAreaA, largestSingleRemnantAreaB, EPS_AREA)
+      || preferHigher(closedSheetsA, closedSheetsB, EPS_COUNT)
+      || preferHigher(firstSheetFillA, firstSheetFillB, EPS_SCORE)
+      || preferHigher(firstSheetCountA, firstSheetCountB, EPS_COUNT)
+      || preferHigher(firstSheetUsedA, firstSheetUsedB, EPS_AREA)
+      || preferLower(tailA, tailB, EPS_AREA)
+      || preferLower(weakestA, weakestB, EPS_AREA)
+      || preferHigher(concentrationA, concentrationB, EPS_SCORE)
+      || preferHigher(remnantA, remnantB, EPS_SCORE);
     if (targetWinner) return targetWinner;
   }
 
   if (target === 'waste') {
-    const targetWinner = preferLower(sheetsA, sheetsB)
-      || preferLower(scrapA, scrapB)
-      || preferLower(wasteA, wasteB)
-      || preferHigher(largestSingleRemnantAreaA, largestSingleRemnantAreaB)
-      || preferHigher(remnantA, remnantB)
-      || preferLower(fragmentationA, fragmentationB)
-      || preferLower(spreadA, spreadB)
-      || preferHigher(firstSheetUsedA, firstSheetUsedB)
-      || preferHigher(firstSheetCountA, firstSheetCountB)
-      || preferHigher(firstSheetFillA, firstSheetFillB)
-      || preferHigher(closedSheetsA, closedSheetsB)
-      || preferLower(underfillA, underfillB)
-      || preferLower(tailFillA, tailFillB)
-      || preferLower(tailA, tailB)
-      || preferLower(weakestA, weakestB)
-      || preferHigher(concentrationA, concentrationB)
-      || preferLower(setupsA, setupsB)
-      || preferLower(directionA, directionB)
-      || preferLower(stepsA, stepsB)
-      || preferLower(lenA, lenB)
-      || preferLower(panelSawA, panelSawB)
-      || preferLower(varietyA, varietyB)
-      || preferHigher(seriesA, seriesB);
+    const targetWinner = preferLower(sheetsA, sheetsB, EPS_COUNT)
+      || preferLower(scrapA, scrapB, EPS_AREA)
+      || preferLower(wasteA, wasteB, EPS_AREA)
+      || preferHigher(largestSingleRemnantAreaA, largestSingleRemnantAreaB, EPS_AREA)
+      || preferHigher(remnantA, remnantB, EPS_SCORE)
+      || preferLower(fragmentationA, fragmentationB, EPS_SCORE)
+      || preferLower(spreadA, spreadB, EPS_SCORE)
+      || preferHigher(firstSheetUsedA, firstSheetUsedB, EPS_AREA)
+      || preferHigher(firstSheetCountA, firstSheetCountB, EPS_COUNT)
+      || preferHigher(firstSheetFillA, firstSheetFillB, EPS_SCORE)
+      || preferHigher(closedSheetsA, closedSheetsB, EPS_COUNT)
+      || preferLower(underfillA, underfillB, EPS_SCORE)
+      || preferLower(tailFillA, tailFillB, EPS_SCORE)
+      || preferLower(tailA, tailB, EPS_AREA)
+      || preferLower(weakestA, weakestB, EPS_AREA)
+      || preferHigher(concentrationA, concentrationB, EPS_SCORE)
+      || preferLower(setupsA, setupsB, EPS_COUNT)
+      || preferLower(directionA, directionB, EPS_COUNT)
+      || preferLower(stepsA, stepsB, EPS_COUNT)
+      || preferLower(lenA, lenB, EPS_LEN)
+      || preferLower(panelSawA, panelSawB, EPS_SCORE)
+      || preferLower(varietyA, varietyB, EPS_SCORE)
+      || preferHigher(seriesA, seriesB, EPS_SCORE);
     if (targetWinner) return targetWinner;
   }
 
   if (target === 'remnants') {
-    const targetWinner = preferLower(sheetsA, sheetsB)
-      || preferHigher(largestSingleRemnantAreaA, largestSingleRemnantAreaB)
-      || preferHigher(largestSingleRemnantShortA, largestSingleRemnantShortB)
-      || preferLower(fragmentationA, fragmentationB)
-      || preferLower(spreadA, spreadB)
-      || preferHigher(remnantA, remnantB)
-      || preferLower(scrapA, scrapB)
-      || preferLower(wasteA, wasteB)
-      || preferLower(stripMixA, stripMixB)
-      || preferLower(orientationMixA, orientationMixB)
-      || preferHigher(stripPurityA, stripPurityB)
-      || preferLower(familySplitA, familySplitB)
-      || preferHigher(familyCohesionA, familyCohesionB)
-      || preferLower(underfillA, underfillB)
-      || preferLower(tailFillA, tailFillB)
-      || preferLower(tailA, tailB)
-      || preferLower(weakestA, weakestB)
-      || preferHigher(concentrationA, concentrationB)
-      || preferLower(setupsA, setupsB)
-      || preferLower(directionA, directionB)
-      || preferLower(stepsA, stepsB)
-      || preferLower(lenA, lenB)
-      || preferLower(panelSawA, panelSawB)
-      || preferLower(varietyA, varietyB)
-      || preferHigher(seriesA, seriesB);
+    const targetWinner = preferLower(sheetsA, sheetsB, EPS_COUNT)
+      || preferHigher(largestSingleRemnantAreaA, largestSingleRemnantAreaB, EPS_AREA)
+      || preferHigher(largestSingleRemnantShortA, largestSingleRemnantShortB, EPS_LEN)
+      || preferLower(fragmentationA, fragmentationB, EPS_SCORE)
+      || preferLower(spreadA, spreadB, EPS_SCORE)
+      || preferHigher(remnantA, remnantB, EPS_SCORE)
+      || preferLower(scrapA, scrapB, EPS_AREA)
+      || preferLower(wasteA, wasteB, EPS_AREA)
+      || preferLower(stripMixA, stripMixB, EPS_SCORE)
+      || preferLower(orientationMixA, orientationMixB, EPS_SCORE)
+      || preferHigher(stripPurityA, stripPurityB, EPS_SCORE)
+      || preferLower(familySplitA, familySplitB, EPS_SCORE)
+      || preferHigher(familyCohesionA, familyCohesionB, EPS_SCORE)
+      || preferLower(underfillA, underfillB, EPS_SCORE)
+      || preferLower(tailFillA, tailFillB, EPS_SCORE)
+      || preferLower(tailA, tailB, EPS_AREA)
+      || preferLower(weakestA, weakestB, EPS_AREA)
+      || preferHigher(concentrationA, concentrationB, EPS_SCORE)
+      || preferLower(setupsA, setupsB, EPS_COUNT)
+      || preferLower(directionA, directionB, EPS_COUNT)
+      || preferLower(stepsA, stepsB, EPS_COUNT)
+      || preferLower(lenA, lenB, EPS_LEN)
+      || preferLower(panelSawA, panelSawB, EPS_SCORE)
+      || preferLower(varietyA, varietyB, EPS_SCORE)
+      || preferHigher(seriesA, seriesB, EPS_SCORE);
     if (targetWinner) return targetWinner;
   }
 
-  if (sheetsB !== sheetsA) return (sheetsB < sheetsA) ? b : a;
-  if (panelSawB !== panelSawA) return (panelSawB < panelSawA) ? b : a;
-  if (strictCountB !== strictCountA) return (strictCountB > strictCountA) ? b : a;
-  if (nonStrictB !== nonStrictA) return (nonStrictB < nonStrictA) ? b : a;
-  if (stripMixB !== stripMixA) return (stripMixB < stripMixA) ? b : a;
-  if (familySplitB !== familySplitA) return (familySplitB < familySplitA) ? b : a;
-  if (familyCohesionB !== familyCohesionA) return (familyCohesionB > familyCohesionA) ? b : a;
-  if (sharedBandFragmentB !== sharedBandFragmentA) return (sharedBandFragmentB < sharedBandFragmentA) ? b : a;
-  if (sharedBandMergeB !== sharedBandMergeA) return (sharedBandMergeB > sharedBandMergeA) ? b : a;
-  if (adjacentCutLineFragmentB !== adjacentCutLineFragmentA) return (adjacentCutLineFragmentB < adjacentCutLineFragmentA) ? b : a;
-  if (adjacentCutLineMergeB !== adjacentCutLineMergeA) return (adjacentCutLineMergeB > adjacentCutLineMergeA) ? b : a;
-  if (largeIsolationB !== largeIsolationA) return (largeIsolationB < largeIsolationA) ? b : a;
-  if (largeBandShareB !== largeBandShareA) return (largeBandShareB > largeBandShareA) ? b : a;
-  if (orientationMixB !== orientationMixA) return (orientationMixB < orientationMixA) ? b : a;
-  if (stripPurityB !== stripPurityA) return (stripPurityB > stripPurityA) ? b : a;
-  if (varietyB !== varietyA) return (varietyB < varietyA) ? b : a;
-  if (seriesB !== seriesA) return (seriesB > seriesA) ? b : a;
-  if (wasteB !== wasteA) return (wasteB < wasteA) ? b : a;
-  if (firstSheetUsedB !== firstSheetUsedA) return (firstSheetUsedB > firstSheetUsedA) ? b : a;
-  if (firstSheetCountB !== firstSheetCountA) return (firstSheetCountB > firstSheetCountA) ? b : a;
-  if (firstSheetFillB !== firstSheetFillA) return (firstSheetFillB > firstSheetFillA) ? b : a;
-  if (closedSheetsB !== closedSheetsA) return (closedSheetsB > closedSheetsA) ? b : a;
-  if (underfillB !== underfillA) return (underfillB < underfillA) ? b : a;
-  if (tailFillB !== tailFillA) return (tailFillB < tailFillA) ? b : a;
-  if (scrapB !== scrapA) return (scrapB < scrapA) ? b : a;
-  if (fragmentationB !== fragmentationA) return (fragmentationB < fragmentationA) ? b : a;
-  if (spreadB !== spreadA) return (spreadB < spreadA) ? b : a;
-  if (tailB !== tailA) return (tailB < tailA) ? b : a;
-  if (weakestB !== weakestA) return (weakestB < weakestA) ? b : a;
-  if (concentrationB !== concentrationA) return (concentrationB > concentrationA) ? b : a;
-  if (remnantB !== remnantA) return (remnantB > remnantA) ? b : a;
-  if (stepsB !== stepsA) return (stepsB < stepsA) ? b : a;
-  if (setupsB !== setupsA) return (setupsB < setupsA) ? b : a;
-  if (directionB !== directionA) return (directionB < directionA) ? b : a;
-  if (lenB !== lenA) return (lenB < lenA) ? b : a;
+  const fallbackWinner = preferLower(sheetsA, sheetsB, EPS_COUNT)
+    || preferLower(panelSawA, panelSawB, EPS_SCORE)
+    || preferHigher(strictCountA, strictCountB, EPS_COUNT)
+    || preferLower(nonStrictA, nonStrictB, EPS_COUNT)
+    || preferLower(stripMixA, stripMixB, EPS_SCORE)
+    || preferLower(familySplitA, familySplitB, EPS_SCORE)
+    || preferHigher(familyCohesionA, familyCohesionB, EPS_SCORE)
+    || preferLower(sharedBandFragmentA, sharedBandFragmentB, EPS_SCORE)
+    || preferHigher(sharedBandMergeA, sharedBandMergeB, EPS_SCORE)
+    || preferLower(adjacentCutLineFragmentA, adjacentCutLineFragmentB, EPS_SCORE)
+    || preferHigher(adjacentCutLineMergeA, adjacentCutLineMergeB, EPS_SCORE)
+    || preferLower(largeIsolationA, largeIsolationB, EPS_SCORE)
+    || preferHigher(largeBandShareA, largeBandShareB, EPS_SCORE)
+    || preferLower(orientationMixA, orientationMixB, EPS_SCORE)
+    || preferHigher(stripPurityA, stripPurityB, EPS_SCORE)
+    || preferLower(varietyA, varietyB, EPS_SCORE)
+    || preferHigher(seriesA, seriesB, EPS_SCORE)
+    || preferLower(wasteA, wasteB, EPS_AREA)
+    || preferHigher(firstSheetUsedA, firstSheetUsedB, EPS_AREA)
+    || preferHigher(firstSheetCountA, firstSheetCountB, EPS_COUNT)
+    || preferHigher(firstSheetFillA, firstSheetFillB, EPS_SCORE)
+    || preferHigher(closedSheetsA, closedSheetsB, EPS_COUNT)
+    || preferLower(underfillA, underfillB, EPS_SCORE)
+    || preferLower(tailFillA, tailFillB, EPS_SCORE)
+    || preferLower(scrapA, scrapB, EPS_AREA)
+    || preferLower(fragmentationA, fragmentationB, EPS_SCORE)
+    || preferLower(spreadA, spreadB, EPS_SCORE)
+    || preferLower(tailA, tailB, EPS_AREA)
+    || preferLower(weakestA, weakestB, EPS_AREA)
+    || preferHigher(concentrationA, concentrationB, EPS_SCORE)
+    || preferHigher(remnantA, remnantB, EPS_SCORE)
+    || preferLower(stepsA, stepsB, EPS_COUNT)
+    || preferLower(setupsA, setupsB, EPS_COUNT)
+    || preferLower(directionA, directionB, EPS_COUNT)
+    || preferLower(lenA, lenB, EPS_LEN);
+  if (fallbackWinner) return fallbackWinner;
 
   const compositeA = computeOptimizationCompositeScore(a);
   const compositeB = computeOptimizationCompositeScore(b);
-  if (Math.abs(compositeB - compositeA) > 1e-9) return (compositeB > compositeA) ? b : a;
+  if (Math.abs(compositeB - compositeA) > 1e-6) return (compositeB > compositeA) ? b : a;
 
   // Tie-breaker: higher utilization
   const utilA = parseFloat(a.utilization) || 0;
   const utilB = parseFloat(b.utilization) || 0;
-  if (utilB !== utilA) return (utilB > utilA) ? b : a;
+  if (Math.abs(utilB - utilA) > 0.01) return (utilB > utilA) ? b : a;
 
   return a;
 }
@@ -10667,7 +10659,8 @@ function cutlistGuillotinePack(itemsToPlace, sw, sh, kerf, options = {}) {
     const hasExplicitUsableThreshold = (typeof autoWorkshopThresholds !== 'undefined' && autoWorkshopThresholds) || (Math.max(0, parseFloat(minWSetting) || 0) > 0) || (Math.max(0, parseFloat(minHSetting) || 0) > 0);
     const isBottomWaste = (y + h) >= sh - 1;
     const usableWidthThreshold = sw > 1500 ? 600 : sw * 0.3;
-    const type = forceScrap ? 'scrap' : (hasExplicitUsableThreshold && typeof isUsableWasteDims === 'function' ? (isUsableWasteDims(w, h) ? 'usable' : 'scrap') : ((!isBottomWaste && w >= usableWidthThreshold && h >= 20) ? 'usable' : 'scrap'));
+    const fallbackUsable = (!isBottomWaste && w >= usableWidthThreshold && h >= 20) || (Math.min(w, h) >= 150 && w * h >= 60000);
+    const type = forceScrap ? 'scrap' : (hasExplicitUsableThreshold && typeof isUsableWasteDims === 'function' ? (isUsableWasteDims(w, h) ? 'usable' : 'scrap') : (fallbackUsable ? 'usable' : 'scrap'));
     return { x, y, w, h, type };
   };
 
@@ -10722,6 +10715,10 @@ function cutlistGuillotinePack(itemsToPlace, sw, sh, kerf, options = {}) {
     let bestLargestRemnantArea = -1;
     let bestUsedArea = -1;
     let bestScrapArea = Infinity;
+    let bestSetups = Infinity;
+    let bestDirectionChanges = Infinity;
+    let bestSteps = Infinity;
+    let bestCutLengthMm = Infinity;
     let bestPassDescription = '';
 
     for (const sortMode of sortModes) {
@@ -10743,29 +10740,60 @@ function cutlistGuillotinePack(itemsToPlace, sw, sh, kerf, options = {}) {
           const scrapArea = computeScrapAreaFromWastes(sheet.wastes);
           const skippedCount = pass.skipped.length;
 
+          // Rzeczywiste metryki cięcia (dla 'production' oceniamy wszystkie niedominowane kandydaty, zamiast traktować je jak 'remnants')
+          let setups = packTarget === 'production' ? Infinity : 0;
+          let directionChanges = packTarget === 'production' ? Infinity : 0;
+          let steps = packTarget === 'production' ? Infinity : 0;
+          let cutLengthMm = packTarget === 'production' ? Infinity : 0;
+          if (packTarget === 'production' && skippedCount <= bestSkippedCount && sheet.rects.length > 0) {
+            const slicingPlan = (typeof tryBuildSlicingCutPlanFromRects === 'function')
+              ? tryBuildSlicingCutPlanFromRects(sheet)
+              : null;
+            if (slicingPlan && typeof buildCutPlanMetrics === 'function') {
+              const metrics = buildCutPlanMetrics(slicingPlan);
+              sheet.cutPlan = slicingPlan;
+              sheet.cutMetrics = metrics;
+              setups = Number(metrics.setups) || 0;
+              directionChanges = Number(metrics.directionChanges) || 0;
+              steps = Number(metrics.steps) || 0;
+              cutLengthMm = Number(metrics.totalCutLengthMm) || 0;
+            }
+          }
+
           // Wybór best zależy od celu:
-          // - 'sheets': min skipped -> max usedArea -> min scrapArea -> max largestRemnant
-          // - 'waste':  min skipped -> max usedArea -> min scrapArea -> max largestRemnant (a przy remisie na skipped/usedArea liczy się głównie najmniej drobnych ścinków!)
-          // - 'remnants'/'production': min skipped -> max largestRemnant -> max usedArea -> min scrapArea
+          // - 'sheets':     min skipped -> max usedArea -> min scrapArea -> max largestRemnant
+          // - 'waste':      min skipped -> min scrapArea -> max usedArea -> max largestRemnant
+          // - 'production': min skipped -> min setups -> min directionChanges -> min steps -> min cutLengthMm -> min scrapArea -> max usedArea -> max largestRemnant
+          // - 'remnants':   min skipped -> max largestRemnant -> max usedArea -> min scrapArea
           let isBetter = false;
-          if (packTarget === 'waste') {
-            isBetter =
-              (skippedCount < bestSkippedCount) ||
-              (skippedCount === bestSkippedCount && scrapArea < bestScrapArea) ||
-              (skippedCount === bestSkippedCount && scrapArea === bestScrapArea && usedArea > bestUsedArea) ||
-              (skippedCount === bestSkippedCount && scrapArea === bestScrapArea && usedArea === bestUsedArea && largestRemnantArea > bestLargestRemnantArea);
-          } else if (packTarget === 'sheets') {
-            isBetter =
-              (skippedCount < bestSkippedCount) ||
-              (skippedCount === bestSkippedCount && usedArea > bestUsedArea) ||
-              (skippedCount === bestSkippedCount && usedArea === bestUsedArea && scrapArea < bestScrapArea) ||
-              (skippedCount === bestSkippedCount && usedArea === bestUsedArea && scrapArea === bestScrapArea && largestRemnantArea > bestLargestRemnantArea);
-          } else {
-            isBetter =
-              (skippedCount < bestSkippedCount) ||
-              (skippedCount === bestSkippedCount && largestRemnantArea > bestLargestRemnantArea) ||
-              (skippedCount === bestSkippedCount && largestRemnantArea === bestLargestRemnantArea && usedArea > bestUsedArea) ||
-              (skippedCount === bestSkippedCount && largestRemnantArea === bestLargestRemnantArea && usedArea === bestUsedArea && scrapArea < bestScrapArea);
+          if (skippedCount < bestSkippedCount) {
+            isBetter = true;
+          } else if (skippedCount === bestSkippedCount) {
+            if (packTarget === 'waste') {
+              isBetter =
+                (scrapArea < bestScrapArea - 100) ||
+                (Math.abs(scrapArea - bestScrapArea) <= 100 && usedArea > bestUsedArea + 100) ||
+                (Math.abs(scrapArea - bestScrapArea) <= 100 && Math.abs(usedArea - bestUsedArea) <= 100 && largestRemnantArea > bestLargestRemnantArea + 100);
+            } else if (packTarget === 'sheets') {
+              isBetter =
+                (usedArea > bestUsedArea + 100) ||
+                (Math.abs(usedArea - bestUsedArea) <= 100 && scrapArea < bestScrapArea - 100) ||
+                (Math.abs(usedArea - bestUsedArea) <= 100 && Math.abs(scrapArea - bestScrapArea) <= 100 && largestRemnantArea > bestLargestRemnantArea + 100);
+            } else if (packTarget === 'production') {
+              isBetter =
+                (setups < bestSetups) ||
+                (setups === bestSetups && directionChanges < bestDirectionChanges) ||
+                (setups === bestSetups && directionChanges === bestDirectionChanges && steps < bestSteps) ||
+                (setups === bestSetups && directionChanges === bestDirectionChanges && steps === bestSteps && cutLengthMm < bestCutLengthMm - 1) ||
+                (setups === bestSetups && directionChanges === bestDirectionChanges && steps === bestSteps && Math.abs(cutLengthMm - bestCutLengthMm) <= 1 && scrapArea < bestScrapArea - 100) ||
+                (setups === bestSetups && directionChanges === bestDirectionChanges && steps === bestSteps && Math.abs(cutLengthMm - bestCutLengthMm) <= 1 && Math.abs(scrapArea - bestScrapArea) <= 100 && usedArea > bestUsedArea + 100) ||
+                (setups === bestSetups && directionChanges === bestDirectionChanges && steps === bestSteps && Math.abs(cutLengthMm - bestCutLengthMm) <= 1 && Math.abs(scrapArea - bestScrapArea) <= 100 && Math.abs(usedArea - bestUsedArea) <= 100 && largestRemnantArea > bestLargestRemnantArea + 100);
+            } else {
+              isBetter =
+                (largestRemnantArea > bestLargestRemnantArea + 100) ||
+                (Math.abs(largestRemnantArea - bestLargestRemnantArea) <= 100 && usedArea > bestUsedArea + 100) ||
+                (Math.abs(largestRemnantArea - bestLargestRemnantArea) <= 100 && Math.abs(usedArea - bestUsedArea) <= 100 && scrapArea < bestScrapArea - 100);
+            }
           }
 
           if (isBetter) {
@@ -10773,6 +10801,10 @@ function cutlistGuillotinePack(itemsToPlace, sw, sh, kerf, options = {}) {
             bestLargestRemnantArea = largestRemnantArea;
             bestUsedArea = usedArea;
             bestScrapArea = scrapArea;
+            bestSetups = setups;
+            bestDirectionChanges = directionChanges;
+            bestSteps = steps;
+            bestCutLengthMm = cutLengthMm;
             bestSheet = sheet;
             bestPass = pass;
             bestPassDescription = passDescription;
@@ -10812,10 +10844,10 @@ function cutlistGuillotinePack(itemsToPlace, sw, sh, kerf, options = {}) {
     totalScrapArea: sheets.reduce((sum, s) => sum + computeScrapAreaFromWastes(s.wastes), 0),
     totalUsableArea: sheets.reduce((sum, s) => sum + computeUsableAreaFromWastes(s.wastes), 0),
     totalUsableRemnantScore: sheets.reduce((sum, s) => sum + computeUsableRemnantQualityFromWastes(s.wastes), 0),
-    totalCutSteps: 0,
-    totalSetups: 0,
-    totalDirectionChanges: 0,
-    totalCutLengthMm: 0
+    totalCutSteps: sheets.reduce((sum, s) => sum + (s.cutMetrics ? (s.cutMetrics.steps || 0) : 0), 0),
+    totalSetups: sheets.reduce((sum, s) => sum + (s.cutMetrics ? (s.cutMetrics.setups || 0) : 0), 0),
+    totalDirectionChanges: sheets.reduce((sum, s) => sum + (s.cutMetrics ? (s.cutMetrics.directionChanges || 0) : 0), 0),
+    totalCutLengthMm: sheets.reduce((sum, s) => sum + (s.cutMetrics ? (s.cutMetrics.totalCutLengthMm || 0) : 0), 0)
   });
 }
 
@@ -11725,7 +11757,7 @@ function clearAllImpl(){
   resetPanelSawWorkshopConfig('standard');
   setActiveOptimizationProfile(OPTIMIZATION_PROFILE_PRESETS.standard);
   setOptimizationMode('auto');
-  setOptimizationTarget('production');
+  setOptimizationTarget('waste');
   if (el('kerf')) el('kerf').value = '3';
   if (el('sheetTrim')) el('sheetTrim').value = String(sheetTrimMm);
   setAllNewEdges(false);
@@ -14417,6 +14449,154 @@ function runExactPatternMultiSheetPass(itemsToPlace, sheetTypes, kerf, trimMm, d
   return bestMulti;
 }
 
+// Normalizacja stolarska orientacji arkusza: jeśli pierwsze cięcie użytkowe (po S0) ma cutSide='far'
+// (np. 'Odpad 28 mm' na samym dole albo wąski pas na prawej krawędzi), odbijamy cały arkusz tak,
+// aby to pierwsze cięcie wypadało od GÓRY (y=0) / od LEWEJ (x=0). Dzięki temu podgląd, lista cięć,
+// SVG, PDF, PNG i okleina pozostają w 100% spójne z realną pracą stolarza na pile.
+function normalizeSheetOrientationForBaseEdge(sheet, kerf = 0) {
+  if (!sheet || !sheet.cutPlan || !Array.isArray(sheet.cutPlan.steps) || sheet.cutPlan.steps.length === 0) return false;
+  if (typeof shouldPreserveManualCutPlan === 'function' && shouldPreserveManualCutPlan(sheet)) return false;
+
+  const firstStep = sheet.cutPlan.steps.find(s => s && !s.isTrim && (Number(s.stage) || 0) >= 1);
+  if (!firstStep || firstStep.cutSide !== 'far') return false;
+
+  const flipY = firstStep.direction === 'horizontal';
+  const flipX = firstStep.direction === 'vertical';
+  if (!flipY && !flipX) return false;
+
+  const sw = roundDim(Number(sheet.sheetW) || 0);
+  const sh = roundDim(Number(sheet.sheetH) || 0);
+  const kerfFallback = Math.max(0, Number(sheet.kerfMm != null ? sheet.kerfMm : kerf) || 0);
+  const trimMm = roundDim(Math.max(0, Number(sheet.trimMm != null ? sheet.trimMm : (typeof sheetTrimMm !== 'undefined' ? sheetTrimMm : 0)) || 0));
+  const usableW = Math.max(0, sw - 2 * trimMm);
+  const usableH = Math.max(0, sh - 2 * trimMm);
+
+  const flipEdges = (edges) => {
+    if (!edges || typeof edges !== 'object') return edges;
+    if (flipY) return { ...edges, t: edges.b, b: edges.t };
+    return { ...edges, l: edges.r, r: edges.l };
+  };
+
+  const flipRect = (r) => {
+    if (!r || typeof r !== 'object') return r;
+    const next = { ...r };
+    if (flipY) {
+      next.y = roundDim(Math.max(0, sh - ((Number(r.y) || 0) + (Number(r.h) || 0))));
+    } else {
+      next.x = roundDim(Math.max(0, sw - ((Number(r.x) || 0) + (Number(r.w) || 0))));
+    }
+    if (r.edges) next.edges = flipEdges(r.edges);
+    return next;
+  };
+
+  const rectsById = new Map();
+  if (Array.isArray(sheet.rects)) {
+    sheet.rects = sheet.rects.map(r => {
+      const updated = flipRect(r);
+      if (updated && updated.id != null) rectsById.set(String(updated.id), updated);
+      return updated;
+    });
+  }
+
+  if (Array.isArray(sheet.wastes)) {
+    sheet.wastes = sheet.wastes.map(w => {
+      if (!w || typeof w !== 'object') return w;
+      const next = { ...w };
+      if (flipY) {
+        next.y = roundDim(Math.max(0, sh - ((Number(w.y) || 0) + (Number(w.h) || 0))));
+      } else {
+        next.x = roundDim(Math.max(0, sw - ((Number(w.x) || 0) + (Number(w.w) || 0))));
+      }
+      return next;
+    });
+  }
+
+  // Zaktualizuj metadane strict2Stage, aby walidacja doesStrict2StageMatchRects pozostała w 100% zgodna
+  if (sheet.strict2Stage && Array.isArray(sheet.strict2Stage.strips)) {
+    const F = typeof DIM_ROUND_FACTOR === 'number' ? DIM_ROUND_FACTOR : 100;
+    const axisIsStrip = (flipY && sheet.strict2Stage.firstStage === 'horizontal')
+      || (flipX && sheet.strict2Stage.firstStage === 'vertical');
+    const usableSpan = flipY ? usableH : usableW;
+    const remapRectRef = (r) => {
+      if (r && r.id != null && rectsById.has(String(r.id))) return rectsById.get(String(r.id));
+      return flipRect(r);
+    };
+    const nextStrips = sheet.strict2Stage.strips.map(strip => {
+      if (!strip || typeof strip !== 'object') return strip;
+      const sCopy = { ...strip };
+      if (axisIsStrip && Number.isFinite(Number(sCopy.size))) {
+        const nextStart = roundDim(Math.max(0, usableSpan - ((Number(sCopy.start) || 0) + (Number(sCopy.size) || 0))));
+        sCopy.start = nextStart;
+        if (typeof sCopy.startU === 'number') sCopy.startU = Math.round(nextStart * F);
+      }
+      if (Array.isArray(sCopy.rects)) sCopy.rects = sCopy.rects.map(remapRectRef);
+      if (Array.isArray(sCopy.subStrips)) {
+        const nextSubs = sCopy.subStrips.map(sub => {
+          if (!sub || typeof sub !== 'object') return sub;
+          const subCopy = { ...sub };
+          if (!axisIsStrip && Number.isFinite(Number(subCopy.size))) {
+            const nextStart = roundDim(Math.max(0, usableSpan - ((Number(subCopy.start) || 0) + (Number(subCopy.size) || 0))));
+            subCopy.start = nextStart;
+            if (typeof subCopy.startU === 'number') subCopy.startU = Math.round(nextStart * F);
+          }
+          if (Array.isArray(subCopy.rects)) subCopy.rects = subCopy.rects.map(remapRectRef);
+          return subCopy;
+        });
+        if (!axisIsStrip) nextSubs.sort((a, b) => (Number(a.start) || 0) - (Number(b.start) || 0));
+        sCopy.subStrips = nextSubs;
+      }
+      return sCopy;
+    });
+    if (axisIsStrip) nextStrips.sort((a, b) => (Number(a.start) || 0) - (Number(b.start) || 0));
+    sheet.strict2Stage = { ...sheet.strict2Stage, strips: nextStrips };
+  }
+
+  // Odbij kroki cięcia z dokładnym przesunięciem szerokości rzazu (blade band [pos, pos+gap] -> [L-(pos+gap), L-pos])
+  const inferStepGap = (s, span) => {
+    const pSpan = Number(span);
+    const cSz = Number(s.cutSizeMm);
+    const rSz = Number(s.remnantSizeMm);
+    if (Number.isFinite(pSpan) && Number.isFinite(cSz) && Number.isFinite(rSz)) {
+      const diff = pSpan - cSz - rSz;
+      if (diff >= -0.01 && diff <= kerfFallback + 0.05) return Math.max(0, Math.min(kerfFallback, diff));
+    }
+    return kerfFallback;
+  };
+
+  const nextSteps = sheet.cutPlan.steps.map(s => {
+    if (!s || typeof s !== 'object' || s.isTrim || (Number(s.stage) || 0) === 0) return s;
+    const copy = { ...s };
+    if (flipY) {
+      if (copy.direction === 'horizontal') {
+        const gap = inferStepGap(copy, copy.panelH);
+        copy.position = roundDim(Math.max(0, Math.min(sh, sh - ((Number(copy.position) || 0) + gap))));
+        copy.cutSide = copy.cutSide === 'far' ? 'near' : (copy.cutSide === 'near' ? 'far' : copy.cutSide);
+      } else if (copy.direction === 'vertical' && copy.startMm != null && copy.endMm != null) {
+        const s0 = Number(copy.startMm) || 0;
+        const s1 = Number(copy.endMm) || 0;
+        copy.startMm = roundDim(Math.max(0, sh - Math.max(s0, s1)));
+        copy.endMm = roundDim(Math.min(sh, sh - Math.min(s0, s1)));
+      }
+    } else {
+      if (copy.direction === 'vertical') {
+        const gap = inferStepGap(copy, copy.panelW);
+        copy.position = roundDim(Math.max(0, Math.min(sw, sw - ((Number(copy.position) || 0) + gap))));
+        copy.cutSide = copy.cutSide === 'far' ? 'near' : (copy.cutSide === 'near' ? 'far' : copy.cutSide);
+      } else if (copy.direction === 'horizontal' && copy.startMm != null && copy.endMm != null) {
+        const s0 = Number(copy.startMm) || 0;
+        const s1 = Number(copy.endMm) || 0;
+        copy.startMm = roundDim(Math.max(0, sw - Math.max(s0, s1)));
+        copy.endMm = roundDim(Math.min(sw, sw - Math.min(s0, s1)));
+      }
+    }
+    return copy;
+  });
+
+  sheet.cutPlan = { ...sheet.cutPlan, steps: nextSteps };
+  if (typeof storeCutPlanInCache === 'function') storeCutPlanInCache(sheet, sheet.cutPlan);
+  return true;
+}
+
 // NOWE: Główna funkcja optymalizacji dla wielu płyt o różnych wymiarach
 function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {}) {
   const optimizeStartedAt = getSolverNowMs();
@@ -14659,6 +14839,13 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
     lowerBounds.lowerBoundSheets > 0 &&
     (finalResult.usedSheetsCount || 0) === lowerBounds.lowerBoundSheets
   );
+  if (finalResult && Array.isArray(finalResult.sheets)) {
+    for (const sh of finalResult.sheets) {
+      try {
+        normalizeSheetOrientationForBaseEdge(sh, kerf);
+      } catch (_) {}
+    }
+  }
   recordOptimizationTiming('optimizeForMultipleSheets', getSolverNowMs() - optimizeStartedAt);
   finalResult.optimizationTiming = snapshotOptimizationTimingAccumulator(rootTimingAccumulator);
 
@@ -14876,9 +15063,6 @@ function benchmarkOptimizationProfiles(runs = 2, modes = ['auto', 'fast', 'stand
 }
 
 function normalizeOptimizationTargets(targets) {
-  if (normalizeOptimizationTarget('production') === 'production') {
-    return ['production'];
-  }
   const rawTargets = Array.isArray(targets) ? targets : [targets];
   const normalized = [];
   const seen = new Set();
@@ -14935,7 +15119,7 @@ function benchmarkOptimizationTargets(runs = 2, targets = OPTIMIZATION_TARGETS, 
     configuredMode: previousContext.optimizationMode,
     configuredTarget: previousContext.optimizationTarget,
     effectiveTarget: getOptimizationTarget(),
-    targetLockedToProduction: true,
+    targetLockedToProduction: false,
     requestedMode: normalizeOptimizationMode(requestedMode),
     targets: entries.map(entry => ({
       requestedTarget: entry.requestedTarget,
@@ -19372,7 +19556,7 @@ function initializeApplicationDefaults() {
   updateNewEdgeLabels();
   setNewGrain('horizontal');
   setOptimizationMode('auto');
-  setOptimizationTarget('production');
+  setOptimizationTarget('waste');
   setSheetGrain('horizontal');
   setSheetGrainEnabled(false, false);
   setAutoSaveStatus(AUTO_SAVE_DEFAULT_STATUS, 'muted');

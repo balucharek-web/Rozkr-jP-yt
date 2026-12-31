@@ -74,6 +74,7 @@ function loadEngineSandbox(overrides = {}) {
       extractFunction(ENGINE_SOURCE, 'compareCarpenterPreference'),
       extractFunction(ENGINE_SOURCE, 'computeCuttingLowerBounds'),
       extractFunction(ENGINE_SOURCE, 'solveExact1DStripKnapsack'),
+      extractFunction(ENGINE_SOURCE, 'normalizeSheetOrientationForBaseEdge'),
     ].join('\n\n'),
     sandbox,
   );
@@ -379,4 +380,126 @@ test('regresja ze zrzutu ekranu: 3x Front 11 u dołu dostają poziome cięcie i 
   );
 });
 
+test('normalizeSheetOrientationForBaseEdge przenosi pierwsze cięcie Odpad 28 mm z dołu na górę płyty', () => {
+  const { normalizeSheetOrientationForBaseEdge } = loadEngineSandbox();
+  const sheet = {
+    sheetW: 2440,
+    sheetH: 1220,
+    kerfMm: 3,
+    trimMm: 0,
+    rects: [
+      { id: 'r1', x: 0, y: 0, w: 970, h: 280, edges: { t: true, b: false, l: true, r: false } },
+      { id: 'r2', x: 973, y: 0, w: 510, h: 280, edges: { t: false, b: true, l: false, r: false } },
+    ],
+    wastes: [{ x: 0, y: 1192, w: 2440, h: 28, type: 'scrap' }],
+    strict2Stage: {
+      firstStage: 'vertical',
+      strips: [
+        {
+          start: 0,
+          size: 970,
+          rects: [{ id: 'r1', x: 0, y: 0, w: 970, h: 280 }],
+          subStrips: [{ start: 0, size: 280, rects: [{ id: 'r1', x: 0, y: 0, w: 970, h: 280 }] }],
+        },
+      ],
+    },
+    cutPlan: {
+      mode: 'strict-2stage',
+      steps: [
+        {
+          stage: 1, direction: 'horizontal', cutSide: 'far', isWasteCut: true,
+          position: 1189, lengthMm: 2440, startMm: 0, endMm: 2440,
+          panelW: 2440, panelH: 1220, cutSizeMm: 28, remnantSizeMm: 1189,
+        },
+        {
+          stage: 2, direction: 'vertical', cutSide: 'near', isWasteCut: false,
+          position: 970, lengthMm: 1189, startMm: 0, endMm: 1189,
+          panelW: 2440, panelH: 1189, cutSizeMm: 970, remnantSizeMm: 1467,
+        },
+      ],
+    },
+  };
 
+  const flipped = normalizeSheetOrientationForBaseEdge(sheet, 3);
+  assert.equal(flipped, true);
+  // Odpad 28 mm wylądował na samej górze (y = 0)
+  assert.equal(sheet.wastes[0].y, 0);
+  assert.equal(sheet.wastes[0].h, 28);
+  // Pierwsze cięcie poziome: position = 28 mm, cutSide = 'near' (od góry!)
+  assert.equal(sheet.cutPlan.steps[0].position, 28);
+  assert.equal(sheet.cutPlan.steps[0].cutSide, 'near');
+  // Drugie cięcie pionowe biegnie dokładnie od y = 31 do y = 1220
+  assert.equal(sheet.cutPlan.steps[1].startMm, 31);
+  assert.equal(sheet.cutPlan.steps[1].endMm, 1220);
+  // Formatki zostały odbite w pionie (y = 1220 - 280 = 940), okleina t<->b zamieniona
+  assert.equal(sheet.rects[0].y, 940);
+  assert.equal(sheet.rects[0].edges.t, false);
+  assert.equal(sheet.rects[0].edges.b, true);
+  assert.equal(sheet.rects[1].edges.t, true);
+  assert.equal(sheet.rects[1].edges.b, false);
+  // strict2Stage zaktualizowane spójnie
+  assert.equal(sheet.strict2Stage.strips[0].subStrips[0].start, 940);
+  assert.equal(sheet.strict2Stage.strips[0].rects[0].y, 940);
+
+  // Ponowne wywołanie nie powinno już obracać arkusza
+  assert.equal(normalizeSheetOrientationForBaseEdge(sheet, 3), false);
+});
+
+test('wszystkie profile szybkości dzielą identyczne wagi funkcji celu (DEFAULT_OPTIMIZATION_SCORE_WEIGHTS)', () => {
+  assert.match(ENGINE_SOURCE, /const DEFAULT_OPTIMIZATION_SCORE_WEIGHTS = Object\.freeze\(/);
+  const weightRefs = ENGINE_SOURCE.match(/scoreWeights:\s*DEFAULT_OPTIMIZATION_SCORE_WEIGHTS/g) || [];
+  assert.equal(weightRefs.length, 3, 'fast, standard i deep powinny używać DEFAULT_OPTIMIZATION_SCORE_WEIGHTS');
+  assert.match(
+    ENGINE_SOURCE,
+    /function getActiveOptimizationScoreWeights\(\)\s*\{\s*return DEFAULT_OPTIMIZATION_SCORE_WEIGHTS;\s*\}/,
+  );
+});
+
+test('compareStrict2StageResults stosuje tolerancje fizyczne i stawia scrap/waste przed drobnymi metrykami w production', () => {
+  const ctx = loadEngineSandbox({
+    getOptimizationTarget: () => 'production',
+    isCarpenterFirstOptimizationTarget: () => false,
+    computeOptimizationCompositeScore: () => 0,
+    getSolverFamilyPriority: () => 0,
+    OPTIMIZATION_TARGETS: ['waste', 'sheets', 'production', 'remnants'],
+    normalizeOptimizationTarget: (t) => (['waste', 'sheets', 'production', 'remnants'].includes(t) ? t : 'waste'),
+  });
+  vm.runInContext(
+    [
+      extractFunction(ENGINE_SOURCE, 'compareStrict2StageResults'),
+      extractFunction(ENGINE_SOURCE, 'normalizeOptimizationTargets'),
+    ].join('\n\n'),
+    ctx,
+  );
+
+  // Szum < 1 mm i < 1 cm² nie może przeważyć wyniku nad wyraźnie mniejszym scrapArea
+  const candA = {
+    sheets: [{}], skipped: 0, utilization: '80.0',
+    totalPanelSawPenalty: 1.0, strictSheetCount: 1, nonStrictSheetCount: 0,
+    totalSetups: 4, totalDirectionChanges: 2, totalCutSteps: 10, totalCutLengthMm: 5000,
+    totalScrapArea: 120000, totalWasteArea: 250000,
+    fillSpreadPenalty: 0.1, totalWasteFragmentationPenalty: 0.1,
+  };
+  const candB = {
+    ...candA,
+    totalPanelSawPenalty: 1.005, // szum <= 0.01
+    totalCutLengthMm: 5000.4,    // szum <= 1 mm
+    totalScrapArea: 80000,       // realnie mniej ścinków o 400 cm²
+    totalWasteArea: 210000,
+    fillSpreadPenalty: 0.9,      // gorsza metryka pomocnicza — nie może zablokować mniejszego odpadu!
+  };
+  assert.equal(ctx.compareStrict2StageResults(candA, candB), candB);
+
+  // normalizeOptimizationTargets nie jest już zablokowane na ['production']
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(ctx.normalizeOptimizationTargets(['waste', 'sheets', 'production', 'remnants']))),
+    ['waste', 'sheets', 'production', 'remnants'],
+  );
+  assert.match(ENGINE_SOURCE, /targetLockedToProduction:\s*false/);
+});
+
+test('cutlistGuillotinePack liczy metryki cięcia dla production i ma poprawiony komentarz dla waste', () => {
+  assert.match(ENGINE_SOURCE, /let setups = packTarget === 'production' \? Infinity : 0;/);
+  assert.match(ENGINE_SOURCE, /totalCutSteps:\s*sheets\.reduce\(\(sum, s\) => sum \+ \(s\.cutMetrics \? \(s\.cutMetrics\.steps \|\| 0\) : 0\), 0\)/);
+  assert.match(ENGINE_SOURCE, /'waste':\s+min skipped -> min scrapArea -> max usedArea -> max largestRemnant/);
+});

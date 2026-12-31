@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express, { type Request } from 'express';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import http from 'node:http';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -188,10 +189,32 @@ async function bootstrap() {
     res.json({ ok: true, emailed });
   });
 
+  const httpServer = http.createServer(app);
+
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ...(hmrDisabled ? { hmr: false, ws: false } : { ws: { server: httpServer } }),
+      },
+      plugins: hmrDisabled
+        ? [
+            {
+              name: 'disable-vite-hmr-client-connect',
+              enforce: 'post',
+              transform(code, id) {
+                if (id.replace(/\\/g, '/').includes('/vite/dist/client/client.mjs')) {
+                  return code.replace(
+                    'transport.connect(createHMRHandler(handleMessage));',
+                    '/* HMR disabled: skip WebSocket connect */',
+                  );
+                }
+              },
+            },
+          ]
+        : [],
       appType: 'spa',
     });
     app.get(['/admin', '/admin.html'], async (req, res, next) => {
@@ -216,7 +239,7 @@ async function bootstrap() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`[server] Rozkrój Pro działa na http://localhost:${PORT} (tryb: invite-only, silnik: client-side)`);
   });
 }
