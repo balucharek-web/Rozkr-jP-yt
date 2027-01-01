@@ -1547,5 +1547,218 @@ test('regresja usłojenia: getPlacedRectWasteOrientations i canFitInWaste nie ob
   assert.equal(freeOrients[1].rotated, false);
 });
 
+test('komercyjne scalanie bloków: 3×(280×170) i 4×2×(280×170) scalają się w jeden blok 516 mm z odpadem 268×516', () => {
+  const F = 10;
+  const toU = (mm) => Math.round((Number(mm) || 0) * F);
+  const fromU = (u) => (Number(u) || 0) / F;
+  const ctx = loadEngineSandbox({
+    DIM_EPS: 0.01,
+    DIM_ROUND_FACTOR: F,
+    GEOM_TOL: 0.1,
+    sheetTrimMm: 0,
+    sheetGrainEnabled: false,
+    sheetGrainDirection: 'horizontal',
+    roundDim: (v) => Math.round((Number(v) || 0) * 10) / 10,
+    clamp0Dim: (v) => Math.max(0, Number(v) || 0),
+    isUsableWasteDims: (w, h) => Math.min(w, h) >= 150,
+    buildSheetTrimSteps: () => [],
+    subtractRectFromFree: () => [],
+    rectsOverlap: (a, b) => (
+      a.x < b.x + b.w - 0.1 && a.x + a.w > b.x + 0.1 &&
+      a.y < b.y + b.h - 0.1 && a.y + a.h > b.y + 0.1
+    ),
+  });
+  vm.runInContext(
+    [
+      extractFunction(ENGINE_SOURCE, 'mergeCompatibleStrict2StageStrips'),
+      extractFunction(ENGINE_SOURCE, 'optimizeStrict2StageStripCrossOrientations'),
+      extractFunction(ENGINE_SOURCE, 'buildStrict2StageCutPlanSteps'),
+      extractFunction(ENGINE_SOURCE, 'computeStrict2StageWastes'),
+      extractFunction(ENGINE_SOURCE, 'validateSheetPhysicalFeasibility'),
+    ].join('\n\n'),
+    ctx,
+  );
+
+  const kerf = 3;
+  const makeBok = (id, x, y, edges) => ({ id, x, y, w: 280, h: 170, edges: edges ? { ...edges } : { l: false, r: true, t: false, b: true } });
+
+  const plecy = { id: 'plecy', x: 0, y: 136, w: 1360, h: 380, edges: { l: true, r: false, t: false, b: true } };
+  const stripPlecy = {
+    startU: toU(136), start: 136, sizeU: toU(380), size: 380,
+    rects: [plecy],
+    subStrips: [{ startU: 0, start: 0, sizeU: toU(1360), size: 1360, rects: [plecy] }],
+  };
+
+  const row3Rects = [0, 1, 2].map((c) => makeBok(`b3_${c}`, c * 283, 519));
+  const stripRow3 = {
+    startU: toU(519), start: 519, sizeU: toU(170), size: 170,
+    rects: row3Rects,
+    subStrips: row3Rects.map((r, c) => ({ startU: toU(c * 283), start: c * 283, sizeU: toU(280), size: 280, rects: [r] })),
+  };
+
+  const row45Cols = [0, 1, 2, 3].map((c) => ({
+    startU: toU(c * 283), start: c * 283, sizeU: toU(280), size: 280,
+    rects: [makeBok(`b4_${c}`, c * 283, 692), makeBok(`b5_${c}`, c * 283, 865)],
+  }));
+  const stripRow45 = {
+    startU: toU(692), start: 692, sizeU: toU(343), size: 343,
+    rects: row45Cols.flatMap((s) => s.rects),
+    subStrips: row45Cols,
+  };
+
+  const merged = ctx.mergeCompatibleStrict2StageStrips([stripPlecy, stripRow3, stripRow45], 'horizontal', {
+    toU, fromU, originXU: 0, originYU: 0, crossLimitU: toU(1400), kerfU: toU(kerf), EPSU: 1,
+    isUsableWasteDims: (w, h) => Math.min(w, h) >= 150,
+  });
+
+  // 3 pasy -> 2 pasy: Plecy 51 + jeden scalony blok Bok 69 (h=516, 4 kolumny po 280)
+  assert.equal(merged.length, 2);
+  assert.equal(merged[1].size, 516);
+  assert.equal(merged[1].subStrips.length, 4);
+  assert.deepEqual(Array.from(merged[1].subStrips.map((s) => s.rects.length)), [3, 3, 3, 2]);
+  assert.equal(merged[1].rects.length, 11);
+
+  // Globalne DP ustawia oba pasy od prawej (268×516 i 37×380 po lewej, idealne wyrównanie)
+  const flips = ctx.optimizeStrict2StageStripCrossOrientations(merged, 'horizontal', {
+    toU, fromU, originXU: 0, originYU: 0, crossLimitU: toU(1400), EPSU: 1,
+  });
+  assert.deepEqual(Array.from(flips), [1, 1]);
+  // Okleina l/r zostaje poprawnie zamieniona po odbiciu poziomym
+  assert.equal(plecy.edges.l, false);
+  assert.equal(plecy.edges.r, true);
+  assert.equal(plecy.x, 40);
+  // Wszystkie 4 kolumny Bok 69 startują od x = 271 (odpad 268 + rzaz 3)
+  assert.deepEqual(Array.from(merged[1].subStrips.map((s) => s.start)), [271, 554, 837, 1120]);
+  assert.equal(merged[1].subStrips[0].rects[0].edges.l, true);
+  assert.equal(merged[1].subStrips[0].rects[0].edges.r, false);
+
+  const steps = ctx.buildStrict2StageCutPlanSteps(merged, 'horizontal', {
+    toU, fromU, originXU: 0, originYU: 0, usableSwU: toU(1400), usableShU: toU(1035),
+    sw: 1400, sh: 1035, swU: toU(1400), EPSU: 1, kerfU: toU(kerf), trim: 0,
+  });
+  const wastes = ctx.computeStrict2StageWastes(
+    { firstStage: 'horizontal', strips: merged },
+    0, 0, 1400, 1035, 1400, 1035, kerf, 0,
+  );
+  // Jeden spójny odpad 268×516 po lewej zamiast dwóch rozbitych (268×343 + 551×170)
+  assert.ok(wastes.some((w) => w.x === 0 && w.y === 519 && w.w === 268 && w.h === 516));
+  // Resztka 280×170 w 4. kolumnie
+  assert.ok(wastes.some((w) => w.w === 280 && w.h === 170));
+
+  const sheet = {
+    sheetW: 1400, sheetH: 1035, kerfMm: kerf,
+    rects: merged.flatMap((s) => s.rects),
+    wastes,
+    cutPlan: { mode: 'strict-2stage', firstStage: 'horizontal', steps },
+  };
+  assert.equal(ctx.validateSheetPhysicalFeasibility(sheet, kerf, { requireGuillotinePlan: true }).length, 0);
+});
+
+test('globalne DP orientacji eliminuje przesunięcie o 12 mm także bez scalania i działa symetrycznie dla firstStage=vertical', () => {
+  const F = 10;
+  const toU = (mm) => Math.round((Number(mm) || 0) * F);
+  const fromU = (u) => (Number(u) || 0) / F;
+  const ctx = loadEngineSandbox({
+    DIM_EPS: 0.01,
+    DIM_ROUND_FACTOR: F,
+    roundDim: (v) => Math.round((Number(v) || 0) * 10) / 10,
+  });
+  vm.runInContext(
+    extractFunction(ENGINE_SOURCE, 'optimizeStrict2StageStripCrossOrientations'),
+    ctx,
+  );
+
+  // Poziomo: 3×280 (odpad 551) obok 4×280 (odpad 268) — obie muszą dostać tę samą orientację (1,1)
+  const s1Rects = [0, 1, 2].map((c) => ({ id: `a${c}`, x: c * 283, y: 0, w: 280, h: 170, edges: { l: true, r: false, t: false, b: false } }));
+  const s2Rects = [0, 1, 2, 3].map((c) => ({ id: `b${c}`, x: c * 283, y: 173, w: 280, h: 170, edges: { l: true, r: false, t: false, b: false } }));
+  const s1 = { startU: 0, start: 0, sizeU: toU(170), size: 170, rects: s1Rects, subStrips: s1Rects.map((r, c) => ({ startU: toU(c * 283), start: c * 283, sizeU: toU(280), size: 280, rects: [r] })) };
+  const s2 = { startU: toU(173), start: 173, sizeU: toU(170), size: 170, rects: s2Rects, subStrips: s2Rects.map((r, c) => ({ startU: toU(c * 283), start: c * 283, sizeU: toU(280), size: 280, rects: [r] })) };
+
+  const flipsH = ctx.optimizeStrict2StageStripCrossOrientations([s1, s2], 'horizontal', {
+    toU, fromU, originXU: 0, originYU: 0, crossLimitU: toU(1400), EPSU: 1,
+  });
+  assert.deepEqual(flipsH, [1, 1]);
+  // Idealne wyrównanie ostatnich trzech kolumn — zero przesunięcia o 12 mm!
+  assert.deepEqual(s1.subStrips.map((s) => s.start), [554, 837, 1120]);
+  assert.deepEqual(s2.subStrips.map((s) => s.start), [271, 554, 837, 1120]);
+  assert.equal(s1.subStrips[0].rects[0].edges.l, false);
+  assert.equal(s1.subStrips[0].rects[0].edges.r, true);
+
+  // Pionowo (firstStage='vertical'): identyczne wyrównanie i zamiana okleiny t/b
+  const v1Rects = [0, 1, 2].map((c) => ({ id: `va${c}`, x: 0, y: c * 283, w: 170, h: 280, edges: { l: false, r: false, t: true, b: false } }));
+  const v2Rects = [0, 1, 2, 3].map((c) => ({ id: `vb${c}`, x: 173, y: c * 283, w: 170, h: 280, edges: { l: false, r: false, t: true, b: false } }));
+  const v1 = { startU: 0, start: 0, sizeU: toU(170), size: 170, rects: v1Rects, subStrips: v1Rects.map((r, c) => ({ startU: toU(c * 283), start: c * 283, sizeU: toU(280), size: 280, rects: [r] })) };
+  const v2 = { startU: toU(173), start: 173, sizeU: toU(170), size: 170, rects: v2Rects, subStrips: v2Rects.map((r, c) => ({ startU: toU(c * 283), start: c * 283, sizeU: toU(280), size: 280, rects: [r] })) };
+
+  const flipsV = ctx.optimizeStrict2StageStripCrossOrientations([v1, v2], 'vertical', {
+    toU, fromU, originXU: 0, originYU: 0, crossLimitU: toU(1400), EPSU: 1,
+  });
+  assert.deepEqual(flipsV, [1, 1]);
+  assert.deepEqual(v1.subStrips.map((s) => s.start), [554, 837, 1120]);
+  assert.deepEqual(v2.subStrips.map((s) => s.start), [271, 554, 837, 1120]);
+  assert.equal(v1.subStrips[0].rects[0].edges.t, false);
+  assert.equal(v1.subStrips[0].rects[0].edges.b, true);
+});
+
+test('bezpieczeństwo scalania bloków: brak scalania przez pas odpadu i obsługa przestawionych identycznych kolumn', () => {
+  const F = 10;
+  const toU = (mm) => Math.round((Number(mm) || 0) * F);
+  const fromU = (u) => (Number(u) || 0) / F;
+  const ctx = loadEngineSandbox({
+    DIM_EPS: 0.01,
+    DIM_ROUND_FACTOR: F,
+    roundDim: (v) => Math.round((Number(v) || 0) * 10) / 10,
+    isUsableWasteDims: (w, h) => Math.min(w, h) >= 150,
+  });
+  vm.runInContext(
+    extractFunction(ENGINE_SOURCE, 'mergeCompatibleStrict2StageStrips'),
+    ctx,
+  );
+
+  // 1. Przerwa 50 mm (> kerf 3 mm) między pasami — NIE wolno scalić
+  const a1 = { id: 'a1', x: 0, y: 0, w: 280, h: 170 };
+  const b1 = { id: 'b1', x: 0, y: 220, w: 280, h: 170 };
+  const gapRes = ctx.mergeCompatibleStrict2StageStrips([
+    { startU: 0, start: 0, sizeU: toU(170), size: 170, rects: [a1], subStrips: [{ startU: 0, start: 0, sizeU: toU(280), size: 280, rects: [a1] }] },
+    { startU: toU(220), start: 220, sizeU: toU(170), size: 170, rects: [b1], subStrips: [{ startU: 0, start: 0, sizeU: toU(280), size: 280, rects: [b1] }] },
+  ], 'horizontal', { toU, fromU, originXU: 0, originYU: 0, crossLimitU: toU(1400), kerfU: toU(3), EPSU: 1 });
+  assert.equal(gapRes.length, 2);
+
+  // 2. Zabezpieczenie odpadu użytkowego: nie wolno rozbić dużego odpadu 1000×400 na 797×400 + 200×803
+  const wA = { id: 'wa', x: 0, y: 0, w: 397, h: 400 };
+  const wB1 = { id: 'wb1', x: 0, y: 403, w: 397, h: 400 };
+  const wB2 = { id: 'wb2', x: 400, y: 403, w: 797, h: 400 };
+  const guardRes = ctx.mergeCompatibleStrict2StageStrips([
+    { startU: 0, start: 0, sizeU: toU(400), size: 400, rects: [wA], subStrips: [{ startU: 0, start: 0, sizeU: toU(397), size: 397, rects: [wA] }] },
+    { startU: toU(403), start: 403, sizeU: toU(400), size: 400, rects: [wB1, wB2], subStrips: [
+      { startU: 0, start: 0, sizeU: toU(397), size: 397, rects: [wB1] },
+      { startU: toU(400), start: 400, sizeU: toU(797), size: 797, rects: [wB2] },
+    ] },
+  ], 'horizontal', { toU, fromU, originXU: 0, originYU: 0, crossLimitU: toU(1400), kerfU: toU(3), EPSU: 1 });
+  assert.equal(guardRes.length, 2);
+
+  // 3. Przestawione kolumny [400, 280, 280] i [280, 280, 400] — powinny się wyrównać i scalić 1-do-1
+  const rA = [
+    { id: 'ra0', x: 0, y: 0, w: 400, h: 200 },
+    { id: 'ra1', x: 403, y: 0, w: 280, h: 200 },
+    { id: 'ra2', x: 686, y: 0, w: 280, h: 200 },
+  ];
+  const rB = [
+    { id: 'rb0', x: 0, y: 203, w: 280, h: 200 },
+    { id: 'rb1', x: 283, y: 203, w: 280, h: 200 },
+    { id: 'rb2', x: 566, y: 203, w: 400, h: 200 },
+  ];
+  const reorderRes = ctx.mergeCompatibleStrict2StageStrips([
+    { startU: 0, start: 0, sizeU: toU(200), size: 200, rects: rA, subStrips: rA.map((r) => ({ startU: toU(r.x), start: r.x, sizeU: toU(r.w), size: r.w, rects: [r] })) },
+    { startU: toU(203), start: 203, sizeU: toU(200), size: 200, rects: rB, subStrips: rB.map((r) => ({ startU: toU(r.x), start: r.x, sizeU: toU(r.w), size: r.w, rects: [r] })) },
+  ], 'horizontal', { toU, fromU, originXU: 0, originYU: 0, crossLimitU: toU(1400), kerfU: toU(3), EPSU: 1 });
+  assert.equal(reorderRes.length, 1);
+  assert.equal(reorderRes[0].rects.length, 6);
+  assert.deepEqual(Array.from(reorderRes[0].subStrips.map((s) => s.size)), [400, 280, 280]);
+  assert.equal(reorderRes[0].subStrips[0].rects[1].x, 0);
+  assert.equal(reorderRes[0].subStrips[0].rects[1].w, 400);
+});
+
+
 
 

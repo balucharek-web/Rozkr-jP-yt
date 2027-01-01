@@ -7273,6 +7273,431 @@ function preferStrictResultWithWorkshopGuard(reference, candidate) {
   return isWorkshopQualityNotWorse(reference, candidate) ? candidate : reference;
 }
 
+// Komercyjne scalanie sąsiednich, kompatybilnych pasów w jeden jednorodny blok (strict-2stage):
+// np. 3×(280×170) nad 4×2×(280×170) staje się jednym pasem o wysokości 516 mm z 4 kolumnami po 280 mm
+// oraz jednym dużym odpadem 268×516 mm zamiast dwóch rozbitych odpadów i przesunięcia o 12 mm.
+function mergeCompatibleStrict2StageStrips(strips, firstStage, context = {}) {
+  const ordered = Array.isArray(strips) ? strips : [];
+  if (ordered.length < 2) return ordered;
+
+  const toU = typeof context.toU === 'function' ? context.toU : ((mm) => Math.round(Number(mm) || 0));
+  const fromU = typeof context.fromU === 'function' ? context.fromU : ((u) => Number(u) || 0);
+  const originXU = Number(context.originXU) || 0;
+  const originYU = Number(context.originYU) || 0;
+  const crossLimitU = Math.max(0, Number(context.crossLimitU) || 0);
+  const kerfU = Math.max(0, Number(context.kerfU) || 0);
+  const EPSU = Math.max(1, Number(context.EPSU) || 1);
+  const isUsable = typeof context.isUsableWasteDims === 'function'
+    ? context.isUsableWasteDims
+    : ((w, h) => Math.min(Number(w) || 0, Number(h) || 0) >= 150);
+
+  const isHorz = firstStage === 'horizontal';
+  const primaryOriginU = isHorz ? originYU : originXU;
+
+  const getStartU = (o) => (typeof (o && o.startU) === 'number') ? o.startU : toU(o && o.start);
+  const getSizeU = (o) => (typeof (o && o.sizeU) === 'number') ? o.sizeU : toU(o && o.size);
+
+  const rectPrimaryPos = (r) => toU(isHorz ? r.y : r.x);
+  const rectPrimaryDim = (r) => toU(isHorz ? r.h : r.w);
+  const shiftRectPrimary = (r, deltaU) => {
+    if (!deltaU) return;
+    if (isHorz) r.y = roundDim(fromU(toU(r.y) + deltaU));
+    else r.x = roundDim(fromU(toU(r.x) + deltaU));
+  };
+  const shiftRectCross = (r, deltaU) => {
+    if (!deltaU) return;
+    if (isHorz) r.x = roundDim(fromU(toU(r.x) + deltaU));
+    else r.y = roundDim(fromU(toU(r.y) + deltaU));
+  };
+
+  const wasteMetrics = (rectsList) => {
+    let usableArea = 0;
+    let bestUtility = 0;
+    for (const [wU, hU] of rectsList) {
+      const w = Math.max(0, fromU(wU));
+      const h = Math.max(0, fromU(hU));
+      if (w <= 0 || h <= 0) continue;
+      if (isUsable(w, h)) {
+        usableArea += w * h;
+        const util = w * h * Math.min(w, h);
+        if (util > bestUtility) bestUtility = util;
+      }
+    }
+    return { usableArea, bestUtility };
+  };
+
+  const sortSubs = (strip) => (Array.isArray(strip && strip.subStrips) ? strip.subStrips : [])
+    .filter(s => s && Array.isArray(s.rects) && s.rects.length > 0)
+    .slice()
+    .sort((a, b) => getStartU(a) - getStartU(b));
+
+  const tryBuildColumnAlignment = (subsA, subsB) => {
+    const minLen = Math.min(subsA.length, subsB.length);
+    if (minLen === 0) return null;
+
+    // 1. Najczystszy przypadek: dokładne dopasowanie prefiksów 0..minLen-1 bez przestawiania kolumn
+    let prefixOk = true;
+    for (let c = 0; c < minLen; c++) {
+      if (Math.abs(getStartU(subsA[c]) - getStartU(subsB[c])) > EPSU ||
+          Math.abs(getSizeU(subsA[c]) - getSizeU(subsB[c])) > EPSU) {
+        prefixOk = false;
+        break;
+      }
+    }
+    if (prefixOk) {
+      return { orderA: subsA, orderB: subsB, reordered: false, minLen };
+    }
+
+    // 2. Jeśli kolumny krótszego pasa są dokładnym podzbiorem szerokości kolumn dłuższego pasa,
+    // dopasuj 1-do-1 zachowując oryginalną kolejność w krótszym pasie (bez zmian rozmiarów/obrotów).
+    const aIsShorter = subsA.length <= subsB.length;
+    const shorter = aIsShorter ? subsA : subsB;
+    const longer = aIsShorter ? subsB : subsA;
+    // Bezpieczeństwo: przestawiaj tylko wtedy, gdy oba pasy zaczynają się przy krawędzi 0 i są zwarte
+    const isTightAtZero = (subs) => {
+      let cur = 0;
+      for (const s of subs) {
+        if (Math.abs(getStartU(s) - cur) > EPSU) return false;
+        cur += getSizeU(s) + kerfU;
+      }
+      return true;
+    };
+    if (!isTightAtZero(subsA) || !isTightAtZero(subsB)) return null;
+
+    const usedLong = new Set();
+    const matchedLong = [];
+    for (const ss of shorter) {
+      const targetSize = getSizeU(ss);
+      const idx = longer.findIndex((ls, li) => !usedLong.has(li) && Math.abs(getSizeU(ls) - targetSize) <= EPSU);
+      if (idx < 0) return null;
+      usedLong.add(idx);
+      matchedLong.push(longer[idx]);
+    }
+    const tailLong = longer.filter((_, li) => !usedLong.has(li));
+    const reorderedLong = matchedLong.concat(tailLong);
+    return {
+      orderA: aIsShorter ? shorter : reorderedLong,
+      orderB: aIsShorter ? reorderedLong : shorter,
+      reordered: true,
+      minLen
+    };
+  };
+
+  const applyTightSubOrder = (subs) => {
+    let cursor = 0;
+    return subs.map((s) => {
+      const oldStartU = getStartU(s);
+      const sizeU = getSizeU(s);
+      const deltaU = cursor - oldStartU;
+      const rects = s.rects.slice();
+      if (deltaU !== 0) {
+        for (const r of rects) shiftRectCross(r, deltaU);
+      }
+      const nextSub = { ...s, startU: cursor, start: fromU(cursor), sizeU, size: fromU(sizeU), rects };
+      cursor += sizeU + kerfU;
+      return nextSub;
+    });
+  };
+
+  const result = [];
+  let acc = ordered[0];
+
+  for (let i = 1; i < ordered.length; i++) {
+    const next = ordered[i];
+    const accStartU = getStartU(acc);
+    const accSizeU = getSizeU(acc);
+    const nextStartU = getStartU(next);
+    const nextSizeU = getSizeU(next);
+    const gapU = nextStartU - (accStartU + accSizeU);
+
+    const accSubs = sortSubs(acc);
+    const nextSubs = sortSubs(next);
+    const accRectTotal = accSubs.reduce((s, sub) => s + sub.rects.length, 0);
+    const nextRectTotal = nextSubs.reduce((s, sub) => s + sub.rects.length, 0);
+
+    const canCheck = gapU >= -EPSU
+      && gapU <= kerfU + EPSU
+      && accSubs.length > 0
+      && nextSubs.length > 0
+      && accRectTotal === (Array.isArray(acc.rects) ? acc.rects.length : 0)
+      && nextRectTotal === (Array.isArray(next.rects) ? next.rects.length : 0);
+
+    const alignment = canCheck ? tryBuildColumnAlignment(accSubs, nextSubs) : null;
+    if (!alignment) {
+      result.push(acc);
+      acc = next;
+      continue;
+    }
+
+    const { orderA, orderB, reordered, minLen } = alignment;
+    const maxLen = Math.max(orderA.length, orderB.length);
+    const mergedStartU = accStartU;
+    const mergedSizeU = (nextStartU + nextSizeU) - accStartU;
+
+    const accEndCrossU = getStartU(accSubs[accSubs.length - 1]) + getSizeU(accSubs[accSubs.length - 1]);
+    const nextEndCrossU = getStartU(nextSubs[nextSubs.length - 1]) + getSizeU(nextSubs[nextSubs.length - 1]);
+    const accTrailU = Math.max(0, crossLimitU - accEndCrossU - (accEndCrossU < crossLimitU - EPSU ? kerfU : 0));
+    const nextTrailU = Math.max(0, crossLimitU - nextEndCrossU - (nextEndCrossU < crossLimitU - EPSU ? kerfU : 0));
+
+    let allowMerge = (minLen === maxLen);
+    if (!allowMerge) {
+      const aIsLonger = orderA.length > orderB.length;
+      const longerOrder = aIsLonger ? orderA : orderB;
+      const shorterSizeU = aIsLonger ? nextSizeU : accSizeU;
+      const oldMetrics = wasteMetrics([
+        [accTrailU, accSizeU],
+        [nextTrailU, nextSizeU]
+      ]);
+      const newWasteList = [[Math.min(accTrailU, nextTrailU), mergedSizeU]];
+      for (let c = minLen; c < maxLen; c++) {
+        newWasteList.push([getSizeU(longerOrder[c]), shorterSizeU]);
+      }
+      const newMetrics = wasteMetrics(newWasteList);
+      allowMerge = newMetrics.usableArea >= oldMetrics.usableArea - 1
+        && (newMetrics.bestUtility >= oldMetrics.bestUtility * 0.98
+          || (newMetrics.usableArea > oldMetrics.usableArea + 1 && newMetrics.bestUtility >= oldMetrics.bestUtility * 0.9));
+    }
+
+    if (!allowMerge) {
+      result.push(acc);
+      acc = next;
+      continue;
+    }
+
+    const finalA = reordered ? applyTightSubOrder(orderA) : orderA;
+    const finalB = reordered ? applyTightSubOrder(orderB) : orderB;
+    const mergedOriginPrimaryU = primaryOriginU + mergedStartU;
+    const mergedSubs = [];
+    const mergedRects = [];
+
+    for (let c = 0; c < maxLen; c++) {
+      if (c < minLen) {
+        const subA = finalA[c];
+        const subB = finalB[c];
+        const combined = subA.rects.concat(subB.rects);
+        mergedSubs.push({
+          startU: getStartU(subA),
+          start: fromU(getStartU(subA)),
+          sizeU: getSizeU(subA),
+          size: fromU(getSizeU(subA)),
+          rects: combined
+        });
+        for (const r of combined) mergedRects.push(r);
+      } else if (c < finalA.length) {
+        const subA = finalA[c];
+        const rectsA = subA.rects.slice();
+        mergedSubs.push({
+          startU: getStartU(subA),
+          start: fromU(getStartU(subA)),
+          sizeU: getSizeU(subA),
+          size: fromU(getSizeU(subA)),
+          rects: rectsA
+        });
+        for (const r of rectsA) mergedRects.push(r);
+      } else {
+        const subB = finalB[c];
+        const rectsB = subB.rects.slice().sort((r1, r2) => rectPrimaryPos(r1) - rectPrimaryPos(r2));
+        // Dosuń dodatkowe kolumny z kolejnego pasa do początku bloku (czysta translacja bez obrotu/odbicia),
+        // aby cięcia etapu 3 wypadały równo z sąsiednimi kolumnami, a ewentualna resztka została na końcu.
+        let pCursorU = mergedOriginPrimaryU;
+        for (const r of rectsB) {
+          const curPosU = rectPrimaryPos(r);
+          const dimU = rectPrimaryDim(r);
+          if (curPosU > pCursorU + EPSU) {
+            shiftRectPrimary(r, pCursorU - curPosU);
+          }
+          pCursorU = rectPrimaryPos(r) + dimU + kerfU;
+        }
+        mergedSubs.push({
+          startU: getStartU(subB),
+          start: fromU(getStartU(subB)),
+          sizeU: getSizeU(subB),
+          size: fromU(getSizeU(subB)),
+          rects: rectsB
+        });
+        for (const r of rectsB) mergedRects.push(r);
+      }
+    }
+
+    acc = {
+      startU: mergedStartU,
+      start: fromU(mergedStartU),
+      sizeU: mergedSizeU,
+      size: fromU(mergedSizeU),
+      rects: mergedRects,
+      subStrips: mergedSubs
+    };
+  }
+
+  result.push(acc);
+  return result;
+}
+
+// Globalna optymalizacja orientacji poprzecznej pasów (programowanie dynamiczne 2-stanowe O(k)):
+// zamiast odwracać każdy pas niezależnie (co potrafi przesunąć sąsiednie identyczne formatki np. o 12 mm),
+// wybiera jednocześnie orientację (0/1) wszystkich pasów maksymalizując wspólne linie cięcia
+// oraz ciągłość użytecznych odpadów przy tej samej krawędzi bazowej.
+function optimizeStrict2StageStripCrossOrientations(strips, firstStage, context = {}) {
+  const ordered = Array.isArray(strips) ? strips : [];
+  if (ordered.length === 0) return [];
+
+  const toU = typeof context.toU === 'function' ? context.toU : ((mm) => Math.round(Number(mm) || 0));
+  const fromU = typeof context.fromU === 'function' ? context.fromU : ((u) => Number(u) || 0);
+  const originXU = Number(context.originXU) || 0;
+  const originYU = Number(context.originYU) || 0;
+  const crossLimitU = Math.max(0, Number(context.crossLimitU) || 0);
+  const EPSU = Math.max(1, Number(context.EPSU) || 1);
+  const usableMinU = toU(150);
+  const isHorz = firstStage === 'horizontal';
+  const crossOriginU = isHorz ? originXU : originYU;
+
+  const getStartU = (o) => (typeof (o && o.startU) === 'number') ? o.startU : toU(o && o.start);
+  const getSizeU = (o) => (typeof (o && o.sizeU) === 'number') ? o.sizeU : toU(o && o.size);
+
+  const buildProfile = (strip, flipped) => {
+    const subs = Array.isArray(strip && strip.subStrips) ? strip.subStrips : [];
+    if (subs.length === 0) return null;
+    const ranges = subs.map((sub) => {
+      const s0 = getStartU(sub);
+      const sz = getSizeU(sub);
+      const startU = flipped ? Math.max(0, crossLimitU - (s0 + sz)) : s0;
+      return { startU, endU: startU + sz };
+    }).sort((a, b) => a.startU - b.startU);
+
+    const leadWasteU = Math.max(0, ranges[0].startU);
+    const trailWasteU = Math.max(0, crossLimitU - ranges[ranges.length - 1].endU);
+    const nearCutU = leadWasteU > EPSU ? leadWasteU : (ranges[0].endU - ranges[0].startU);
+    const farCutU = trailWasteU > EPSU ? trailWasteU : (ranges[ranges.length - 1].endU - ranges[ranges.length - 1].startU);
+
+    // Symetryczny zbiór wewnętrznych krawędzi (startU i endU) gwarantuje inwariancję względem odbicia lustrzanego
+    const edgeSet = [];
+    for (const rg of ranges) {
+      if (rg.startU > EPSU && rg.startU < crossLimitU - EPSU) edgeSet.push(rg.startU);
+      if (rg.endU > EPSU && rg.endU < crossLimitU - EPSU) edgeSet.push(rg.endU);
+    }
+    edgeSet.sort((a, b) => a - b);
+
+    const unaryScore = (nearCutU + EPSU < farCutU ? 1.0 : (farCutU + EPSU < nearCutU ? -1.0 : 0))
+      + (leadWasteU >= usableMinU ? 0.25 : 0);
+
+    return { ranges, edgeSet, leadWasteU, trailWasteU, unaryScore };
+  };
+
+  const countSharedEdges = (aEdges, bEdges, tolU) => {
+    let i = 0;
+    let j = 0;
+    let matches = 0;
+    while (i < aEdges.length && j < bEdges.length) {
+      const diff = aEdges[i] - bEdges[j];
+      if (Math.abs(diff) <= tolU) {
+        matches++;
+        i++;
+        j++;
+      } else if (diff < 0) {
+        i++;
+      } else {
+        j++;
+      }
+    }
+    return matches;
+  };
+
+  const pairScore = (prevProf, currProf) => {
+    if (!prevProf || !currProf) return 0;
+    let score = 0;
+
+    // 1. Wspólne linie cięcia między sąsiednimi pasami (najsilniejszy czynnik — eliminuje przesunięcia typu 12 mm)
+    const exactMatches = countSharedEdges(prevProf.edgeSet, currProf.edgeSet, EPSU);
+    const nearMatches = countSharedEdges(prevProf.edgeSet, currProf.edgeSet, toU(1.5));
+    const minEdges = Math.max(1, Math.min(prevProf.edgeSet.length, currProf.edgeSet.length));
+    score += exactMatches * 8.0 + Math.max(0, nearMatches - exactMatches) * 2.5;
+    score += (exactMatches / minEdges) * 10.0;
+
+    // 2. Ciągłość odpadów po tej samej krawędzi (pozwala utrzymać duży zwarty pas odpadu po jednej stronie)
+    const minLeadU = Math.min(prevProf.leadWasteU, currProf.leadWasteU);
+    const minTrailU = Math.min(prevProf.trailWasteU, currProf.trailWasteU);
+    if (minLeadU >= usableMinU) {
+      score += 8.5 + (crossLimitU > 0 ? (minLeadU / crossLimitU) * 10.0 : 0);
+    } else if (minLeadU > EPSU) {
+      score += 1.5;
+    }
+    if (minTrailU >= usableMinU) {
+      score += 8.0 + (crossLimitU > 0 ? (minTrailU / crossLimitU) * 10.0 : 0);
+    } else if (minTrailU > EPSU) {
+      score += 1.25;
+    }
+
+    return score;
+  };
+
+  const n = ordered.length;
+  const profiles = ordered.map(strip => [buildProfile(strip, false), buildProfile(strip, true)]);
+  const dp = Array.from({ length: n }, () => [0, 0]);
+  const prevState = Array.from({ length: n }, () => [0, 0]);
+
+  for (let s = 0; s <= 1; s++) {
+    dp[0][s] = profiles[0][s] ? profiles[0][s].unaryScore : 0;
+  }
+  for (let i = 1; i < n; i++) {
+    for (let cur = 0; cur <= 1; cur++) {
+      const curProf = profiles[i][cur];
+      const u = curProf ? curProf.unaryScore : 0;
+      const sc0 = dp[i - 1][0] + pairScore(profiles[i - 1][0], curProf) + u;
+      const sc1 = dp[i - 1][1] + pairScore(profiles[i - 1][1], curProf) + u;
+      if (sc1 > sc0 + 1e-9) {
+        dp[i][cur] = sc1;
+        prevState[i][cur] = 1;
+      } else {
+        dp[i][cur] = sc0;
+        prevState[i][cur] = 0;
+      }
+    }
+  }
+
+  const flips = new Array(n).fill(0);
+  flips[n - 1] = dp[n - 1][1] > dp[n - 1][0] + 1e-9 ? 1 : 0;
+  for (let i = n - 1; i >= 1; i--) {
+    flips[i - 1] = prevState[i][flips[i]];
+  }
+
+  for (let i = 0; i < n; i++) {
+    if (flips[i] !== 1) continue;
+    const strip = ordered[i];
+    const subs = Array.isArray(strip && strip.subStrips) ? strip.subStrips : [];
+    if (subs.length === 0) continue;
+
+    const flippedCrossRects = new Set();
+    const flipRectCross = (r) => {
+      if (!r || flippedCrossRects.has(r)) return;
+      flippedCrossRects.add(r);
+      if (isHorz) {
+        r.x = roundDim(fromU(2 * crossOriginU + crossLimitU - toU(r.x) - toU(r.w)));
+        if (r.edges && typeof r.edges === 'object') {
+          const tmp = r.edges.l; r.edges.l = r.edges.r; r.edges.r = tmp;
+        }
+      } else {
+        r.y = roundDim(fromU(2 * crossOriginU + crossLimitU - toU(r.y) - toU(r.h)));
+        if (r.edges && typeof r.edges === 'object') {
+          const tmp = r.edges.t; r.edges.t = r.edges.b; r.edges.b = tmp;
+        }
+      }
+    };
+
+    for (const sub of subs) {
+      const subStartU = getStartU(sub);
+      const subSizeU = getSizeU(sub);
+      const newSubStartU = Math.max(0, crossLimitU - (subStartU + subSizeU));
+      sub.startU = newSubStartU;
+      sub.start = fromU(newSubStartU);
+      for (const r of (sub.rects || [])) flipRectCross(r);
+    }
+    for (const r of (strip.rects || [])) flipRectCross(r);
+    subs.sort((a, b) => getStartU(a) - getStartU(b));
+  }
+
+  return flips;
+}
+
 function buildStrict2StageCutPlanSteps(strips, firstStage, context = {}) {
   const toU = typeof context.toU === 'function' ? context.toU : ((mm) => Math.round(Number(mm) || 0));
   const fromU = typeof context.fromU === 'function' ? context.fromU : ((u) => Number(u) || 0);
@@ -9906,49 +10331,18 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
           strips.sort((a, b) => getSStartU(a) - getSStartU(b));
         }
 
-        // Dla każdego pasa sprawdź także krawędź poprzeczną (S2) — przenieś węższy pas/odpad na lewą/górną stronę
-        for (const strip of strips) {
-          const subs = Array.isArray(strip && strip.subStrips) ? strip.subStrips : [];
-          if (subs.length === 0) continue;
-          subs.sort((a, b) => getSStartU(a) - getSStartU(b));
-          const fStartU = getSStartU(subs[0]);
-          const fEndU = fStartU + getSSizeU(subs[0]);
-          const lStartU = getSStartU(subs[subs.length - 1]);
-          const lEndU = lStartU + getSSizeU(subs[subs.length - 1]);
-          const nearCrossU = fStartU > EPSU ? fStartU : fEndU;
-          const farCrossU = (lEndU < crossLimitU - EPSU)
-            ? (crossLimitU - lEndU)
-            : (crossLimitU - lStartU);
-          if (farCrossU + EPSU >= nearCrossU) continue;
+        // Scal sąsiednie kompatybilne pasy w jeden jednorodny blok (mniej cięć, brak rozbitych odpadów)
+        const mergedStrips = mergeCompatibleStrict2StageStrips(strips, firstStage, {
+          toU, fromU, originXU, originYU, crossLimitU, kerfU, EPSU, isUsableWasteDims
+        });
+        strips.length = 0;
+        strips.push(...mergedStrips);
 
-          const flippedCrossRects = new Set();
-          const flipRectCross = (r) => {
-            if (!r || flippedCrossRects.has(r)) return;
-            flippedCrossRects.add(r);
-            if (firstStage === 'horizontal') {
-              r.x = roundDim(fromU(2 * crossOriginU + crossLimitU - toU(r.x) - toU(r.w)));
-              if (r.edges && typeof r.edges === 'object') {
-                const tmp = r.edges.l; r.edges.l = r.edges.r; r.edges.r = tmp;
-              }
-            } else {
-              r.y = roundDim(fromU(2 * crossOriginU + crossLimitU - toU(r.y) - toU(r.h)));
-              if (r.edges && typeof r.edges === 'object') {
-                const tmp = r.edges.t; r.edges.t = r.edges.b; r.edges.b = tmp;
-              }
-            }
-          };
-
-          for (const sub of subs) {
-            const subStartU = getSStartU(sub);
-            const subSizeU = getSSizeU(sub);
-            const newSubStartU = Math.max(0, crossLimitU - (subStartU + subSizeU));
-            sub.startU = newSubStartU;
-            sub.start = fromU(newSubStartU);
-            for (const r of (sub.rects || [])) flipRectCross(r);
-          }
-          for (const r of (strip.rects || [])) flipRectCross(r);
-          subs.sort((a, b) => getSStartU(a) - getSStartU(b));
-        }
+        // Globalna optymalizacja orientacji poprzecznej (S2) wszystkich pasów naraz (DP 2-stanowe O(k)):
+        // utrzymuje wspólne linie cięcia i ciągłość odpadów po jednej krawędzi bazowej zamiast obracać pasy osobno.
+        optimizeStrict2StageStripCrossOrientations(strips, firstStage, {
+          toU, fromU, originXU, originYU, crossLimitU, EPSU
+        });
       }
     }
 
