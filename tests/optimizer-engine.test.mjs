@@ -1257,3 +1257,206 @@ test('ALNS z deterministycznym PRNG jest powtarzalny i nigdy nie pogarsza wyniku
   assert.equal(out1.searchKey, out2.searchKey);
 });
 
+test('punkt 1: kompensacja okleiny wchodzi do wejścia packera bez podwójnego odejmowania, a asymetryczny trimPerEdge jest dokładnie wymuszany i walidowany', () => {
+  const ctx = loadEngineSandbox({
+    DIM_EPS: 0.01,
+    GEOM_TOL: 0.1,
+    sheetTrimMm: 0,
+    sheetGrainEnabled: false,
+    sheetGrainDirection: 'horizontal',
+    clamp0Dim: (v) => Math.max(0, Number(v) || 0),
+    roundDim: (v) => Math.round(Number(v) || 0),
+    rectsOverlap: (a, b) => (
+      a.x < b.x + b.w - 0.1 && a.x + a.w > b.x + 0.1 &&
+      a.y < b.y + b.h - 0.1 && a.y + a.h > b.y + 0.1
+    ),
+  });
+  vm.runInContext(
+    [
+      extractFunction(ENGINE_SOURCE, 'normalizeTrimPerEdge'),
+      extractFunction(ENGINE_SOURCE, 'isAsymmetricTrimPerEdge'),
+      extractFunction(ENGINE_SOURCE, 'applyEdgeCompensationToItems'),
+      extractFunction(ENGINE_SOURCE, 'buildSheetTrimSteps'),
+      extractFunction(ENGINE_SOURCE, 'translatePlacedSheetByTrimOffset'),
+      extractFunction(ENGINE_SOURCE, 'validateSheetPhysicalFeasibility'),
+    ].join('\n\n'),
+    ctx,
+  );
+
+  // Kompensacja okleiny 2 mm: formatka 600×400 z okleiną L+P+G staje się 596×398 dla packera, ale źródło pozostaje 600×400
+  const srcItems = [{ id: 'f1', w: 600, h: 400, edges: { l: true, r: true, t: true, b: false } }];
+  const compItems = ctx.applyEdgeCompensationToItems(srcItems, 2);
+  assert.equal(srcItems[0].w, 600);
+  assert.equal(srcItems[0].h, 400);
+  assert.equal(compItems[0].w, 596);
+  assert.equal(compItems[0].h, 398);
+  assert.equal(compItems[0].finW, 600);
+  assert.equal(compItems[0].finH, 400);
+  assert.equal(compItems[0].edgeCompApplied, true);
+  // Idempotentność: ponowne wywołanie nie odejmuje drugi raz
+  const compTwice = ctx.applyEdgeCompensationToItems(compItems, 2);
+  assert.equal(compTwice[0].w, 596);
+  assert.equal(compTwice[0].h, 398);
+
+  // Worker payload i getCutDims muszą zachować i nie odejmować podwójnie
+  assert.match(ENGINE_SOURCE, /if \(item\.edgeCompApplied\) out\.edgeCompApplied = true;/);
+  assert.match(ENGINE_SOURCE, /const alreadyComp = !!\(groupOrRect && groupOrRect\.edgeCompApplied\);/);
+  assert.match(ENGINE_SOURCE, /const solverItems = applyEdgeCompensationToItems\(items,\s*activeEdgeThick\);/);
+
+  // Asymetryczny obrzyn L=15, P=5, G=10, D=20
+  const trimObj = ctx.normalizeTrimPerEdge({ l: 15, r: 5, t: 10, b: 20 }, 0);
+  assert.equal(ctx.isAsymmetricTrimPerEdge(trimObj), true);
+  const innerSheet = {
+    sheetW: 980,
+    sheetH: 570,
+    kerfMm: 3,
+    rects: [{ id: 'r1', x: 0, y: 0, w: 500, h: 300 }],
+    wastes: [{ x: 503, y: 0, w: 477, h: 570 }],
+    cutPlan: { mode: 'layout-slicing', steps: [{ stage: 1, direction: 'vertical', position: 500, startMm: 0, endMm: 570 }] },
+  };
+  ctx.translatePlacedSheetByTrimOffset(innerSheet, 1000, 600, trimObj);
+  assert.equal(innerSheet.sheetW, 1000);
+  assert.equal(innerSheet.sheetH, 600);
+  assert.equal(innerSheet.rects[0].x, 15);
+  assert.equal(innerSheet.rects[0].y, 10);
+  assert.equal(innerSheet.cutPlan.steps.filter((s) => s.isTrim).length, 4);
+  assert.equal(ctx.validateSheetPhysicalFeasibility(innerSheet, 3, { requireGuillotinePlan: true }).length, 0);
+
+  // Naruszenie asymetrycznego prawego marginesu P=5 musi być wykryte
+  innerSheet.rects[0].x = 498; // 498 + 500 = 998 > 1000 - 5 = 995
+  const errs = ctx.validateSheetPhysicalFeasibility(innerSheet, 3);
+  assert.ok(errs.some((e) => e.includes('L15/P5/G10/D20mm')));
+});
+
+test('punkt 2: exactGuillotineTailPack ma kanoniczną deduplikację symetrii i wspiera tryb strict-2stage oraz pętlę ratunkową po ALNS', () => {
+  assert.match(ENGINE_SOURCE, /const failedStateKeys = new Set\(\);/);
+  assert.match(ENGINE_SOURCE, /if \(failedStateKeys\.has\(stateKey\)\) return;/);
+  assert.match(ENGINE_SOURCE, /exactGuillotineTailPack\(baseItems,\s*sw,\s*sh,\s*kerf,\s*\{\s*strict2Stage:\s*true/);
+  assert.match(ENGINE_SOURCE, /const rescuedPostAlns = tryRescueSkippedItemsAcrossSheets\(/);
+  assert.match(ENGINE_SOURCE, /else if \(panelSawStrict2Stage && \(rIdx === 1 \|\| rIdx === 3\) && typeof strict2StageStripPack === 'function'/);
+
+  const ctx = loadEngineSandbox({
+    DIM_EPS: 0.01,
+    DIM_ROUND_FACTOR: 10,
+    GEOM_TOL: 0.1,
+    sheetTrimMm: 0,
+    sheetGrainEnabled: false,
+    sheetGrainDirection: 'horizontal',
+    roundDim: (v) => Math.round(Number(v) || 0),
+    clamp0Dim: (v) => Math.max(0, Number(v) || 0),
+    getSolverNowMs: () => Date.now(),
+    getItemPlacementDims: (item) => ({ w: item.w, h: item.h, rotated: false }),
+    createSheet: (w, h) => ({ sheetW: w, sheetH: h, rects: [], wastes: [] }),
+    isUsableWasteDims: () => true,
+    sortStrict2StageWastesByCutOrder: (w) => w,
+    subtractRectFromFree: () => [],
+    buildStrict2StageCutPlanSteps: () => [{ stage: 1, direction: 'horizontal' }, { stage: 2, direction: 'vertical' }],
+    buildCutPlanMetrics: () => ({ totalCuts: 2, setups: 2 }),
+    storeCutPlanInCache: () => {},
+    rectsOverlap: (a, b) => (
+      a.x < b.x + b.w - 0.1 && a.x + a.w > b.x + 0.1 &&
+      a.y < b.y + b.h - 0.1 && a.y + a.h > b.y + 0.1
+    ),
+  });
+  vm.runInContext(
+    [
+      extractFunction(ENGINE_SOURCE, 'validateSheetPhysicalFeasibility'),
+      extractFunction(ENGINE_SOURCE, 'computeStrict2StageWastes'),
+      extractFunction(ENGINE_SOURCE, 'exactGuillotineTailPack'),
+    ].join('\n\n'),
+    ctx,
+  );
+
+  // Idealny układ strict-2stage: 2 pasy poziome (400 + 3 + 197 = 600)
+  const items = [
+    { id: 's1', w: 500, h: 400 },
+    { id: 's2', w: 497, h: 400 },
+    { id: 's3', w: 1000, h: 197 },
+  ];
+  const strictSheet = ctx.exactGuillotineTailPack(items, 1000, 600, 3, { strict2Stage: true, maxNodes: 10000, maxMs: 150 });
+  assert.ok(strictSheet, 'exactGuillotineTailPack(strict2Stage: true) powinien znaleźć dokładny układ 2-etapowy');
+  assert.equal(strictSheet.strategy, 'exact-strict2stage-bb');
+  assert.equal(strictSheet.cutPlan.mode, 'strict-2stage');
+  assert.equal(strictSheet.rects.length, 3);
+  assert.equal(ctx.validateSheetPhysicalFeasibility(strictSheet, 3, { requireGuillotinePlan: true }).length, 0);
+});
+
+test('punkt 4: Two-Phase Simplex LP spełnia silną dualność, a LP Column Generation obsługuje mieszane pule płyt i >24 grupy formatek', () => {
+  assert.match(ENGINE_SOURCE, /runLpColumnGenerationMultiSheetPass\(sortedItems,\s*sortedSheets,\s*kerf,\s*effectiveTrimMm,\s*optimizationDeadlineMs\)/);
+
+  const ctx = loadEngineSandbox({
+    DIM_EPS: 0.01,
+    DIM_ROUND_FACTOR: 10,
+    GEOM_TOL: 0.1,
+    panelSawStrict2Stage: false,
+    sheetGrainEnabled: false,
+    sheetGrainDirection: 'horizontal',
+    roundDim: (v) => Math.round(Number(v) || 0),
+    clamp0Dim: (v) => Math.max(0, Number(v) || 0),
+    getSolverNowMs: () => Date.now(),
+    isSolverTimeBudgetExpired: () => false,
+    getFirstCutDirection: () => 'auto',
+    getOptimizationTarget: () => 'waste',
+    getItemPlacementDims: (item) => ({ w: item.w, h: item.h, rotated: false }),
+    createSheet: (w, h) => ({ sheetW: w, sheetH: h, rects: [], wastes: [] }),
+    isUsableWasteDims: (w, h) => w >= 200 && h >= 200,
+    sortStrict2StageWastesByCutOrder: (w) => w,
+    subtractRectFromFree: () => [],
+    buildStrict2StageCutPlanSteps: () => [{ stage: 1, direction: 'horizontal' }, { stage: 2, direction: 'vertical' }],
+    buildCutPlanMetrics: () => ({ totalCuts: 2, setups: 2 }),
+    storeCutPlanInCache: () => {},
+    validateSheetPhysicalFeasibility: () => [],
+    runGreedyMultiSheetPass: () => ({ sheets: [], skipped: 0 }),
+    cutlistGuillotineMultiSheetMixedPack: (items, sheetsPool) => ({
+      sheets: [{ sheetW: sheetsPool[0].w, sheetH: sheetsPool[0].h, rects: items.map((it) => ({ id: it.id, x: 0, y: 0, w: it.w, h: it.h })) }],
+      skipped: 0,
+    }),
+    summarizeOptimizationResult: (r, origCount) => ({
+      ...r,
+      originalSheetsCount: origCount,
+      usedSheetsCount: (r.sheets || []).length,
+    }),
+  });
+  vm.runInContext(
+    [
+      extractFunction(ENGINE_SOURCE, 'solveExact1DStripKnapsack'),
+      extractFunction(ENGINE_SOURCE, 'computeStrict2StageWastes'),
+      extractFunction(ENGINE_SOURCE, 'solveSimplexLP'),
+      extractFunction(ENGINE_SOURCE, 'runLpColumnGenerationMultiSheetPass'),
+    ].join('\n\n'),
+    ctx,
+  );
+
+  // Test silnej dualności Simplex: min (2*x0 + 3*x1) s.t. x0 + 2*x1 >= 4, 3*x0 + x1 >= 3, x0 <= 10, x1 <= 10
+  // Optimum: x0 = 0.4, x1 = 1.8 -> obj = 0.8 + 5.4 = 6.2
+  const lp = ctx.solveSimplexLP(
+    [2, 3],
+    [[1, 2], [3, 1]],
+    [4, 3],
+    [[1, 0], [0, 1]],
+    [10, 10],
+  );
+  assert.ok(lp && lp.feasible, 'solveSimplexLP powinien znaleźć dopuszczalne optimum');
+  assert.ok(Math.abs(lp.obj - 6.2) < 1e-4, `Oczekiwano obj=6.2, otrzymano ${lp.obj}`);
+  const dualObj = 4 * lp.pi[0] + 3 * lp.pi[1] - 10 * lp.sigma[0] - 10 * lp.sigma[1];
+  assert.ok(Math.abs(lp.obj - dualObj) < 1e-4, `Naruszenie silnej dualności: primal=${lp.obj}, dual=${dualObj}`);
+
+  // Mieszana pula płyt (1400×900 + 800×600) i 26 unikalnych grup formatek (> dawnego limitu 24!)
+  const mixedItems = Array.from({ length: 26 }, (_, i) => ({
+    id: `g${i}`,
+    w: 180 + (i % 7) * 20,
+    h: 120 + Math.floor(i / 7) * 18,
+  }));
+  const mixedSheets = [
+    { id: 'ms1', name: 'Duża 1', w: 1400, h: 900, type: 'full' },
+    { id: 'ms2', name: 'Duża 2', w: 1400, h: 900, type: 'full' },
+    { id: 'ms3', name: 'Mała 1', w: 800, h: 600, type: 'quarter' },
+  ];
+  const cgRes = ctx.runLpColumnGenerationMultiSheetPass(mixedItems, mixedSheets, 3, 0, Date.now() + 5000);
+  assert.ok(cgRes, 'runLpColumnGenerationMultiSheetPass powinien obsłużyć mieszaną pulę i 26 grup (> 24)');
+  assert.equal(cgRes.skipped, 0);
+  assert.ok(cgRes.sheets.length >= 1 && cgRes.sheets.length <= 3);
+  assert.ok(cgRes.lpLowerBoundSheets >= 1);
+});
+
+
