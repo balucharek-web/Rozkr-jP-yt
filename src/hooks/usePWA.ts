@@ -56,6 +56,101 @@ export interface UsePwaResult {
   checkForUpdates: () => Promise<void>;
 }
 
+function stripPwaCacheBustParam(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has('_pwa_v')) return;
+    url.searchParams.delete('_pwa_v');
+    const clean = `${url.pathname}${url.search}${url.hash}`;
+    window.history.replaceState({}, '', clean);
+  } catch {
+    // ignore history API errors
+  }
+}
+
+function waitForServiceWorkerControl(
+  registration: ServiceWorkerRegistration | null,
+  timeoutMs: number,
+): Promise<boolean> {
+  if (!registration || typeof navigator === 'undefined' || !navigator.serviceWorker) {
+    return Promise.resolve(false);
+  }
+
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let watchedInstalling: ServiceWorker | null = null;
+    let timerId = 0;
+
+    const cleanup = () => {
+      if (timerId) window.clearTimeout(timerId);
+      navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
+      registration.removeEventListener('updatefound', onUpdateFound);
+      if (watchedInstalling) {
+        watchedInstalling.removeEventListener('statechange', onInstallingStateChange);
+        watchedInstalling = null;
+      }
+    };
+
+    const finish = (controlled: boolean) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(controlled);
+    };
+
+    const onControllerChange = () => finish(true);
+
+    const activateWaiting = (worker: ServiceWorker | null) => {
+      if (!worker) return;
+      try {
+        worker.postMessage({ type: 'SKIP_WAITING' });
+      } catch {
+        // ignore messaging errors
+      }
+    };
+
+    const onInstallingStateChange = () => {
+      if (!watchedInstalling) return;
+      if (watchedInstalling.state === 'installed') {
+        if (navigator.serviceWorker.controller) {
+          activateWaiting(watchedInstalling);
+        } else {
+          finish(true);
+        }
+      } else if (watchedInstalling.state === 'activated') {
+        finish(true);
+      } else if (watchedInstalling.state === 'redundant') {
+        finish(false);
+      }
+    };
+
+    const watchWorker = (worker: ServiceWorker | null) => {
+      if (!worker || watchedInstalling === worker) return;
+      if (watchedInstalling) {
+        watchedInstalling.removeEventListener('statechange', onInstallingStateChange);
+      }
+      watchedInstalling = worker;
+      watchedInstalling.addEventListener('statechange', onInstallingStateChange);
+      onInstallingStateChange();
+    };
+
+    const onUpdateFound = () => {
+      watchWorker(registration.installing);
+    };
+
+    timerId = window.setTimeout(() => finish(false), timeoutMs);
+    navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
+    registration.addEventListener('updatefound', onUpdateFound);
+
+    if (registration.waiting) {
+      activateWaiting(registration.waiting);
+    } else if (registration.installing) {
+      watchWorker(registration.installing);
+    }
+  });
+}
+
 export function usePWA(): UsePwaResult {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isStandalone, setIsStandalone] = useState<boolean>(detectStandaloneMode);
@@ -76,10 +171,30 @@ export function usePWA(): UsePwaResult {
   const checkingRef = useRef(false);
   const lastCheckAtRef = useRef(0);
   const reloadingRef = useRef(false);
+  const isUpdatingRef = useRef(false);
+  const remoteBuildIdRef = useRef<string | null>(null);
+
+  // Usuń jednorazowy parametr cache-bustingu z adresu URL po aktualizacji
+  useEffect(() => {
+    stripPwaCacheBustParam();
+  }, []);
+
+  const performFreshReload = useCallback((cacheBustToken?: string) => {
+    if (reloadingRef.current || typeof window === 'undefined') return;
+    reloadingRef.current = true;
+    try {
+      const url = new URL(window.location.href);
+      const token = cacheBustToken || String(Date.now());
+      url.searchParams.set('_pwa_v', token);
+      window.location.replace(url.toString());
+    } catch {
+      window.location.reload();
+    }
+  }, []);
 
   const checkRemoteVersion = useCallback(async () => {
     if (typeof window === 'undefined' || !navigator.onLine) return;
-    if (checkingRef.current) return;
+    if (checkingRef.current || isUpdatingRef.current || reloadingRef.current) return;
     const now = Date.now();
     if (now - lastCheckAtRef.current < 10_000) return;
     lastCheckAtRef.current = now;
@@ -113,7 +228,16 @@ export function usePWA(): UsePwaResult {
       const currentBuildId = CURRENT_BUILD_INFO.buildId;
       if (!currentBuildId || remote.buildId === currentBuildId) return;
 
-      if (sessionDismissedRef.current || dismissedBuildIdRef.current === remote.buildId) return;
+      if (
+        isUpdatingRef.current ||
+        reloadingRef.current ||
+        sessionDismissedRef.current ||
+        dismissedBuildIdRef.current === remote.buildId
+      ) {
+        return;
+      }
+
+      remoteBuildIdRef.current = remote.buildId;
 
       const remoteCount =
         typeof remote.commitCount === 'number' && Number.isFinite(remote.commitCount) && remote.commitCount > 0
@@ -143,7 +267,7 @@ export function usePWA(): UsePwaResult {
     const updateSW = registerSW({
       immediate: true,
       onNeedRefresh() {
-        if (sessionDismissedRef.current) return;
+        if (sessionDismissedRef.current || isUpdatingRef.current || reloadingRef.current) return;
         setUpdateAvailable(true);
         // Spróbuj zaktualizować metadane w tle bez pokazywania kolejnego osobnego powiadomienia
         lastCheckAtRef.current = 0;
@@ -193,13 +317,10 @@ export function usePWA(): UsePwaResult {
       setIosGuideOpen(false);
     };
 
-    // Gdy nowy Service Worker przejmie kontrolę podczas ręcznej aktualizacji — odśwież stronę
+    // Gdy nowy Service Worker przejmie kontrolę podczas ręcznej aktualizacji — odśwież stronę świeżym URL
     const onControllerChange = () => {
-      if (reloadingRef.current) return;
-      if (isUpdating) {
-        reloadingRef.current = true;
-        window.location.reload();
-      }
+      if (!isUpdatingRef.current || reloadingRef.current) return;
+      performFreshReload(remoteBuildIdRef.current || undefined);
     };
 
     window.addEventListener('beforeinstallprompt', onBeforeInstall);
@@ -222,41 +343,66 @@ export function usePWA(): UsePwaResult {
       document.removeEventListener('visibilitychange', onVisibility);
       navigator.serviceWorker?.removeEventListener('controllerchange', onControllerChange);
     };
-  }, [checkRemoteVersion, isUpdating]);
+  }, [checkRemoteVersion, performFreshReload]);
 
   const applyUpdate = useCallback(async () => {
+    if (isUpdatingRef.current || reloadingRef.current) return;
+    isUpdatingRef.current = true;
     setIsUpdating(true);
-    try {
-      // Usuń przestarzałe cache przeglądarki, aby pobrać w całości najnowszą wersję
-      if ('caches' in window) {
-        const keys = await window.caches.keys();
-        await Promise.all(keys.map((key) => window.caches.delete(key)));
-      }
-    } catch {
-      // ignore cache clearing errors
-    }
+
+    const cacheBustToken = remoteBuildIdRef.current || String(Date.now());
+    const reg = swRegistrationRef.current;
 
     try {
-      if (updateSWRef.current) {
-        await updateSWRef.current(true);
+      // 1. Najpierw uruchom pobranie nowego Service Workera (nie usuwaj cache w trakcie jego instalacji!)
+      if (reg) {
+        try {
+          await reg.update();
+        } catch {
+          // ignore transient network errors
+        }
       }
-      if (swRegistrationRef.current) {
-        await swRegistrationRef.current.update();
-        if (swRegistrationRef.current.waiting) {
-          swRegistrationRef.current.waiting.postMessage({ type: 'SKIP_WAITING' });
+
+      // 2. Jeśli nowy SW jest już pobrany lub właśnie się instaluje — aktywuj go i poczekaj na przejęcie kontroli
+      if (reg && (reg.waiting || reg.installing)) {
+        const controlled = await waitForServiceWorkerControl(reg, 8000);
+        if (controlled) {
+          performFreshReload(cacheBustToken);
+          return;
+        }
+      }
+
+      // 3. Jeśli nadal nie było gotowego SW (np. rozjazd HTTP cache / CDN) — odśwież index.html w cache przeglądarki
+      try {
+        await fetch('./index.html', { cache: 'reload' });
+      } catch {
+        // ignore if offline or relative index path not served directly
+      }
+
+      try {
+        if ('caches' in window) {
+          const keys = await window.caches.keys();
+          await Promise.all(keys.map((key) => window.caches.delete(key)));
+        }
+      } catch {
+        // ignore cache clearing errors
+      }
+
+      // 4. Spróbuj jeszcze raz wyrejestrować stary SW tylko gdy wykryto inną wersję bez oczekującego SW
+      if (reg) {
+        try {
+          await reg.unregister();
+        } catch {
+          // ignore unregister errors
         }
       }
     } catch {
-      // fallback to reload below
+      // przejdź do świeżego przeładowania poniżej
     }
 
-    // Zabezpieczenie: zawsze przeładuj stronę nawet jeśli updateSW nie wykonał reloadu (np. iOS Safari)
-    window.setTimeout(() => {
-      if (reloadingRef.current) return;
-      reloadingRef.current = true;
-      window.location.reload();
-    }, 600);
-  }, []);
+    // 5. Zawsze zakończ pojedynczym przeładowaniem z pominięciem starego cache index.html
+    performFreshReload(cacheBustToken);
+  }, [performFreshReload]);
 
   const dismissUpdate = useCallback(() => {
     // Jedno powiadomienie na sesję — nawet jeśli w tle pojawią się kolejne aktualizacje, nie wyskakują następne banery
