@@ -33,6 +33,31 @@ let expertVerticalFirst = true;
 let panelSawStrict2Stage = false;
 let lastStrict2StageValidationErrors = [];
 const STRICT_2_STAGE_PORTFOLIO_DEBUG_LOGS = false;
+const SOLVER_DIAGNOSTICS_LIMIT = 50;
+const solverDiagnostics = [];
+function recordSolverDiagnostic(scope, error) {
+  try {
+    const message = error && typeof error === 'object' && error.message
+      ? String(error.message)
+      : String(error || 'unknown error');
+    solverDiagnostics.push({
+      scope: String(scope || 'solver'),
+      message,
+      at: Date.now()
+    });
+    if (solverDiagnostics.length > SOLVER_DIAGNOSTICS_LIMIT) {
+      solverDiagnostics.splice(0, solverDiagnostics.length - SOLVER_DIAGNOSTICS_LIMIT);
+    }
+  } catch (_) {
+    // Celowo ignorowane: rejestr diagnostyczny nie może nigdy przerwać pracy silnika
+  }
+}
+function getSolverDiagnostics() {
+  return solverDiagnostics.slice();
+}
+function clearSolverDiagnostics() {
+  solverDiagnostics.length = 0;
+}
 let hoveredCutStepIndex = null;
 let cutStepClickedIndex = null; // trwały wybór przez kliknięcie w SVG
 let manualCutPlanEditToken = 0;
@@ -1540,7 +1565,9 @@ function captureDraftInputState(rowAttributeName) {
   try {
     selectionStart = typeof active.selectionStart === 'number' ? active.selectionStart : null;
     selectionEnd = typeof active.selectionEnd === 'number' ? active.selectionEnd : null;
-  } catch (_) {}
+  } catch (err) {
+    recordSolverDiagnostic('captureDraftInputState.selection', err);
+  }
   return {
     rowId: row.getAttribute(rowAttributeName),
     field,
@@ -1561,7 +1588,9 @@ function restoreDraftInputState(rowAttributeName, state) {
   if (typeof state.selectionStart === 'number' && typeof state.selectionEnd === 'number') {
     try {
       input.setSelectionRange(state.selectionStart, state.selectionEnd);
-    } catch (_) {}
+    } catch (err) {
+      recordSolverDiagnostic('restoreDraftInputState.selection', err);
+    }
   }
 }
 
@@ -2097,7 +2126,9 @@ function focusItemDraftField(rowId, field) {
   }
   try {
     if (typeof input.select === 'function') input.select();
-  } catch (_) {}
+  } catch (err) {
+    recordSolverDiagnostic('focusSheetDraftField.select', err);
+  }
   return true;
 }
 
@@ -2474,7 +2505,9 @@ function deepClonePlainData(value) {
   if (typeof structuredClone === 'function') {
     try {
       return structuredClone(value);
-    } catch (_) {}
+    } catch (err) {
+      recordSolverDiagnostic('deepClonePlainData.structuredClone', err);
+    }
   }
   return JSON.parse(JSON.stringify(value));
 }
@@ -5645,11 +5678,27 @@ function getBandPatternRepeatStats(profile, presenceCounts = {}) {
 function computeAdjacentCutLineAlignmentMetrics(candidateLines, referenceLines, crossLimit, tolerance = 2) {
   const limit = Math.max(0, Number(crossLimit) || 0);
   const tol = Math.max(0.000001, Number(tolerance) || 0.000001);
-  const normalizeLines = (lines) => Array.from(new Set((Array.isArray(lines) ? lines : [])
-    .map(line => Math.max(0, Number(line) || 0))
-    .filter(line => line > tol && (limit <= 0 || line < limit - tol))
-    .map(line => Math.round(line / tol) * tol)))
-    .sort((a, b) => a - b);
+  const maxBound = limit > 0 ? (limit - tol) : Infinity;
+  const normalizeLines = (lines) => {
+    if (!Array.isArray(lines) || lines.length === 0) return [];
+    const buf = [];
+    for (let idx = 0; idx < lines.length; idx++) {
+      const raw = Number(lines[idx]);
+      const line = raw > 0 ? raw : 0;
+      if (line > tol && line < maxBound) {
+        buf.push(Math.round(line / tol) * tol);
+      }
+    }
+    const len = buf.length;
+    if (len <= 1) return buf;
+    buf.sort((a, b) => a - b);
+    let write = 1;
+    for (let read = 1; read < len; read++) {
+      if (buf[read] !== buf[write - 1]) buf[write++] = buf[read];
+    }
+    buf.length = write;
+    return buf;
+  };
 
   const candidate = normalizeLines(candidateLines);
   const reference = normalizeLines(referenceLines);
@@ -5676,25 +5725,25 @@ function computeAdjacentCutLineAlignmentMetrics(candidateLines, referenceLines, 
     };
   }
 
-  const usedReference = new Set();
+  // Dwuwskaźnikowe dopasowanie posortowanych list (O(n+m), zero alokacji Set)
   let matchCount = 0;
   let matchQuality = 0;
-
-  for (const line of candidate) {
-    let bestIndex = -1;
-    let bestDistance = Infinity;
-    for (let i = 0; i < reference.length; i++) {
-      if (usedReference.has(i)) continue;
-      const distance = Math.abs(line - reference[i]);
-      if (distance <= tol && distance < bestDistance) {
-        bestDistance = distance;
-        bestIndex = i;
-      }
-    }
-    if (bestIndex >= 0) {
-      usedReference.add(bestIndex);
+  let ci = 0;
+  let ri = 0;
+  const cLen = candidate.length;
+  const rLen = reference.length;
+  while (ci < cLen && ri < rLen) {
+    const diff = candidate[ci] - reference[ri];
+    const dist = diff < 0 ? -diff : diff;
+    if (dist <= tol) {
       matchCount += 1;
-      matchQuality += 1 - Math.min(1, bestDistance / tol);
+      matchQuality += 1 - (dist < tol ? (dist / tol) : 1);
+      ci += 1;
+      ri += 1;
+    } else if (diff < 0) {
+      ci += 1;
+    } else {
+      ri += 1;
     }
   }
 
@@ -7278,7 +7327,7 @@ function preferStrictResultWithWorkshopGuard(reference, candidate) {
 // oraz jednym dużym odpadem 268×516 mm zamiast dwóch rozbitych odpadów i przesunięcia o 12 mm.
 function mergeCompatibleStrict2StageStrips(strips, firstStage, context = {}) {
   const ordered = Array.isArray(strips) ? strips : [];
-  if (ordered.length < 2) return ordered;
+  if (ordered.length < 2) return ordered.slice();
 
   const toU = typeof context.toU === 'function' ? context.toU : ((mm) => Math.round(Number(mm) || 0));
   const fromU = typeof context.fromU === 'function' ? context.fromU : ((u) => Number(u) || 0);
@@ -8013,43 +8062,51 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
   // tak samo jak 'production'. Dawniej non-production miał płytsze beam search,
   // przez co rzadko trafiał na układy "Cutlistowe" z dużymi scalonymi odpadami.
   const useDeepStripSearch = (target === 'production' || target === 'remnants' || target === 'waste');
-  const defaultStripBeamWidth = useDeepStripSearch
-    ? (itemsToPlace.length <= 24 ? (carpenterFirst ? 5 : 4) : (itemsToPlace.length <= 48 ? (carpenterFirst ? 4 : 3) : (carpenterFirst ? 3 : 2)))
-    : (itemsToPlace.length <= 24 ? 3 : 2);
-  const defaultStripBeamDepth = useDeepStripSearch
-    ? (itemsToPlace.length <= 28 ? (carpenterFirst ? 4 : 3) : (carpenterFirst ? 3 : 2))
-    : 2;
-  const defaultStripBeamBranchLimit = useDeepStripSearch
-    ? (itemsToPlace.length <= 28 ? (carpenterFirst ? 5 : 4) : (carpenterFirst ? 4 : 3))
-    : 3;
-  const defaultSubStripBeamWidth = useDeepStripSearch
-    ? (itemsToPlace.length <= 24 ? (carpenterFirst ? 5 : 4) : (carpenterFirst ? 4 : 3))
-    : 3;
-  const defaultSubStripBeamDepth = useDeepStripSearch
-    ? (itemsToPlace.length <= 28 ? (carpenterFirst ? 4 : 3) : (carpenterFirst ? 3 : 2))
-    : 2;
-  const defaultSubStripBeamBranchLimit = useDeepStripSearch
-    ? (itemsToPlace.length <= 28 ? (carpenterFirst ? 5 : 4) : (carpenterFirst ? 4 : 3))
-    : 3;
+  const strictItemCount = itemsToPlace.length;
+  const defaultStripBeamWidth = strictItemCount > 48
+    ? 1
+    : (useDeepStripSearch ? (strictItemCount <= 24 ? (carpenterFirst ? 3 : 2) : 2) : 2);
+  const defaultStripBeamDepth = strictItemCount > 36
+    ? 1
+    : (useDeepStripSearch ? (strictItemCount <= 24 ? 2 : 1) : 1);
+  const defaultStripBeamBranchLimit = strictItemCount > 48
+    ? 2
+    : (useDeepStripSearch ? (strictItemCount <= 24 ? (carpenterFirst ? 3 : 2) : 2) : 2);
+  const defaultSubStripBeamWidth = strictItemCount > 48
+    ? 1
+    : (useDeepStripSearch ? (strictItemCount <= 24 ? (carpenterFirst ? 3 : 2) : 2) : 2);
+  const defaultSubStripBeamDepth = strictItemCount > 36
+    ? 1
+    : (useDeepStripSearch ? (strictItemCount <= 24 ? 2 : 1) : 1);
+  const defaultSubStripBeamBranchLimit = strictItemCount > 48
+    ? 2
+    : (useDeepStripSearch ? (strictItemCount <= 24 ? (carpenterFirst ? 3 : 2) : 2) : 2);
   const stripLookaheadAreaWeight = (useDeepStripSearch ? 0.36 : 0.22) * clampStrictWeight(strictOptions.stripLookaheadMultiplier, 1);
   const subStripLookaheadAreaWeight = (useDeepStripSearch ? 0.42 : 0.28) * clampStrictWeight(strictOptions.subStripLookaheadMultiplier, 1);
   const blockedPenaltyWeight = clampStrictWeight(strictOptions.blockedPenaltyWeight, 1);
   const laneBonusWeight = clampStrictWeight(strictOptions.laneBonusWeight, 1);
   const familyBonusWeight = clampStrictWeight(strictOptions.familyBonusWeight, 1);
-  const stripBeamWidth = clampStrictInt(strictOptions.stripBeamWidth, defaultStripBeamWidth, 1, 6);
-  const stripBeamDepth = clampStrictInt(strictOptions.stripBeamDepth, defaultStripBeamDepth, 1, 4);
-  const stripBeamBranchLimit = clampStrictInt(strictOptions.stripBeamBranchLimit, defaultStripBeamBranchLimit, 1, 6);
+  const allowDeepInnerBeam = !!strictOptions.deepMode && strictItemCount <= 20;
+  const maxOuterWidth = strictItemCount > 48 ? 1 : (strictItemCount > 24 ? 2 : 3);
+  const maxOuterDepth = strictItemCount > 24 ? 1 : 2;
+  const maxOuterBranch = strictItemCount > 48 ? 2 : (strictItemCount > 24 ? 2 : 3);
+  const maxInnerWidth = strictItemCount > 48 ? 1 : (strictItemCount > 24 ? 2 : (allowDeepInnerBeam ? 2 : 2));
+  const maxInnerDepth = allowDeepInnerBeam ? 2 : 1;
+  const maxInnerBranch = strictItemCount > 48 ? 2 : (strictItemCount > 24 ? 2 : 3);
+  const stripBeamWidth = clampStrictInt(strictOptions.stripBeamWidth, defaultStripBeamWidth, 1, maxOuterWidth);
+  const stripBeamDepth = clampStrictInt(strictOptions.stripBeamDepth, defaultStripBeamDepth, 1, maxOuterDepth);
+  const stripBeamBranchLimit = clampStrictInt(strictOptions.stripBeamBranchLimit, defaultStripBeamBranchLimit, 1, maxOuterBranch);
   const stripBeamFutureWeight = clampStrictWeight(strictOptions.stripBeamFutureWeight, target === 'production' ? 0.68 : 0.56);
-  const subStripBeamWidth = clampStrictInt(strictOptions.subStripBeamWidth, defaultSubStripBeamWidth, 1, 6);
-  const subStripBeamDepth = clampStrictInt(strictOptions.subStripBeamDepth, defaultSubStripBeamDepth, 1, 4);
-  const subStripBeamBranchLimit = clampStrictInt(strictOptions.subStripBeamBranchLimit, defaultSubStripBeamBranchLimit, 1, 6);
+  const subStripBeamWidth = clampStrictInt(strictOptions.subStripBeamWidth, defaultSubStripBeamWidth, 1, maxInnerWidth);
+  const subStripBeamDepth = clampStrictInt(strictOptions.subStripBeamDepth, defaultSubStripBeamDepth, 1, maxInnerDepth);
+  const subStripBeamBranchLimit = clampStrictInt(strictOptions.subStripBeamBranchLimit, defaultSubStripBeamBranchLimit, 1, maxInnerBranch);
   const subStripBeamFutureWeight = clampStrictWeight(strictOptions.subStripBeamFutureWeight, target === 'production' ? 0.70 : 0.58);
   const enableStripBeamSearch = stripBeamWidth > 1 && stripBeamDepth > 1;
   const enableSubStripBeamSearch = subStripBeamWidth > 1 && subStripBeamDepth > 1;
   const enableStripBeamDiversity = carpenterFirst && enableStripBeamSearch;
   const enableSubStripBeamDiversity = carpenterFirst && enableSubStripBeamSearch;
-  const stripBeamCandidatePoolLimit = enableStripBeamDiversity ? Math.max(stripBeamBranchLimit, Math.min(18, Math.max(stripBeamBranchLimit * 2, stripBeamWidth * 3))) : stripBeamBranchLimit;
-  const subStripBeamCandidatePoolLimit = enableSubStripBeamDiversity ? Math.max(subStripBeamBranchLimit, Math.min(18, Math.max(subStripBeamBranchLimit * 2, subStripBeamWidth * 3))) : subStripBeamBranchLimit;
+  const stripBeamCandidatePoolLimit = enableStripBeamDiversity ? Math.max(stripBeamBranchLimit, Math.min(6, stripBeamWidth * 2)) : stripBeamBranchLimit;
+  const subStripBeamCandidatePoolLimit = enableSubStripBeamDiversity ? Math.max(subStripBeamBranchLimit, Math.min(6, subStripBeamWidth * 2)) : subStripBeamBranchLimit;
   const strictSheetAreaU2 = Math.max(1, usableSwU * usableShU);
   const stripWorkshopImmediateWeight = target === 'production' ? 0.32 : 0.18;
   const stripWorkshopFutureWeight = target === 'production' ? 0.24 : 0.12;
@@ -8116,7 +8173,8 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
         ph: dims.h,
         pwU: toU(dims.w),
         phU: toU(dims.h),
-        rotated: dims.rotated
+        rotated: dims.rotated,
+        familyKey: computeRectFamilyLayoutKey(it)
       };
     });
 
@@ -8136,12 +8194,21 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
     const crossEvaluationCache = new Map();
     const stripSimulationCache = new Map();
     const stripEvaluationCache = new Map();
+    const setBoundedCache = (cache, key, value, maxSize) => {
+      if (cache.size >= maxSize) cache.clear();
+      cache.set(key, value);
+    };
 
     const getPreparedItemListKey = (items) => {
       if (!Array.isArray(items) || items.length === 0) return '';
       const cached = preparedItemListKeyCache.get(items);
       if (typeof cached === 'string') return cached;
-      const key = items.map(p => String((p && p.item) ? p.item.id : '')).join('|');
+      let key = '';
+      for (let i = 0; i < items.length; i++) {
+        const p = items[i];
+        if (i > 0) key += '|';
+        key += (p && p.item) ? p.item.id : '';
+      }
       preparedItemListKeyCache.set(items, key);
       return key;
     };
@@ -8163,11 +8230,27 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
       stripEvaluationCache.clear();
     };
 
-    const normalizeCutLinesU = (lines, limitU = crossLimitU) => Array.from(new Set((Array.isArray(lines) ? lines : [])
-      .map(line => Math.max(0, Number(line) || 0))
-      .filter(line => line > adjacentCutLineToleranceU && (limitU <= 0 || line < limitU - adjacentCutLineToleranceU))
-      .map(line => Math.round(line / adjacentCutLineToleranceU) * adjacentCutLineToleranceU)))
-      .sort((a, b) => a - b);
+    const normalizeCutLinesU = (lines, limitU = crossLimitU) => {
+      if (!Array.isArray(lines) || lines.length === 0) return [];
+      const maxBound = limitU > 0 ? (limitU - adjacentCutLineToleranceU) : Infinity;
+      const buf = [];
+      for (let idx = 0; idx < lines.length; idx++) {
+        const raw = Number(lines[idx]);
+        const line = raw > 0 ? raw : 0;
+        if (line > adjacentCutLineToleranceU && line < maxBound) {
+          buf.push(Math.round(line / adjacentCutLineToleranceU) * adjacentCutLineToleranceU);
+        }
+      }
+      const len = buf.length;
+      if (len <= 1) return buf;
+      buf.sort((a, b) => a - b);
+      let write = 1;
+      for (let read = 1; read < len; read++) {
+        if (buf[read] !== buf[write - 1]) buf[write++] = buf[read];
+      }
+      buf.length = write;
+      return buf;
+    };
 
     const buildStripCutLinesUFromSimulation = (simulation) => {
       const details = Array.isArray(simulation && simulation.columnDetails) ? simulation.columnDetails : [];
@@ -8383,7 +8466,7 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
         const repetitionFactor = 1 + (Math.min(5, Math.max(0, family.count - 1)) * 0.25);
         penalty += family.area * repetitionFactor;
       }
-      blockedDimensionPenaltyCache.set(cacheKey, penalty);
+      setBoundedCache(blockedDimensionPenaltyCache, cacheKey, penalty, 500);
       return penalty;
     };
 
@@ -8400,7 +8483,7 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
         const bonus = family.area * closeness * repetitionFactor;
         if (bonus > bestBonus) bestBonus = bonus;
       }
-      preservedLaneBonusCache.set(cacheKey, bestBonus);
+      setBoundedCache(preservedLaneBonusCache, cacheKey, bestBonus, 500);
       return bestBonus;
     };
 
@@ -8417,7 +8500,7 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
       for (const count of families.values()) {
         if (count > 1) bonus += (count - 1) * (count - 1);
       }
-      familySeriesBonusCache.set(cacheKey, bonus);
+      setBoundedCache(familySeriesBonusCache, cacheKey, bonus, 400);
       return bonus;
     };
 
@@ -8547,7 +8630,7 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
       };
     };
 
-    const preparedFamilyKeyOf = (p) => computeRectFamilyLayoutKey(p && p.item ? p.item : p);
+    const preparedFamilyKeyOf = (p) => (p && typeof p.familyKey === 'string') ? p.familyKey : computeRectFamilyLayoutKey(p && p.item ? p.item : p);
     const preparedAreaOf = (p) => Math.max(0, Number(p && p.pwU) || 0) * Math.max(0, Number(p && p.phU) || 0);
 
     const buildPreparedFamilyStats = (items) => {
@@ -8566,7 +8649,7 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
         entry.totalArea += area;
         if (area > entry.maxArea) entry.maxArea = area;
       }
-      preparedFamilyStatsCache.set(cacheKey, stats);
+      setBoundedCache(preparedFamilyStatsCache, cacheKey, stats, 400);
       return stats;
     };
 
@@ -8886,7 +8969,20 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
       }
 
       const evaluations = [];
-      const byCrossEntries = Array.from(byCross.entries()).sort((a, b) => b[0] - a[0]);
+      let byCrossEntries = Array.from(byCross.entries());
+      if (byCrossEntries.length > 32) {
+        const bucketLimit = byCrossEntries.length > 80 ? 16 : 24;
+        byCrossEntries.sort((a, b) => {
+          let areaA = 0;
+          for (let i = 0; i < a[1].length; i++) areaA += (a[1][i].pwU * a[1][i].phU);
+          let areaB = 0;
+          for (let i = 0; i < b[1].length; i++) areaB += (b[1][i].pwU * b[1][i].phU);
+          if (areaB !== areaA) return areaB - areaA;
+          return b[0] - a[0];
+        });
+        byCrossEntries = byCrossEntries.slice(0, bucketLimit);
+      }
+      byCrossEntries.sort((a, b) => b[0] - a[0]);
       let dominantCrossU = 0;
       let dominantCrossCount = 0;
       for (const [csKey, bucket] of byCrossEntries) {
@@ -9006,7 +9102,7 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
       }
 
       evaluations.sort(compareImmediateCrossCandidateScore);
-      crossEvaluationCache.set(crossCacheKey, evaluations);
+      setBoundedCache(crossEvaluationCache, crossCacheKey, evaluations, 250);
       return evaluations;
     };
 
@@ -9250,7 +9346,14 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
         }
       }
 
-      const topCandidates = evaluations.slice(0, Math.min(workshopLookaheadTopCandidates, evaluations.length));
+      if (candidates.length > 64) {
+        return evaluations[0];
+      }
+
+      const crossLookaheadLimit = candidates.length > 28
+        ? Math.min(2, workshopLookaheadTopCandidates)
+        : (candidates.length > 16 ? Math.min(3, workshopLookaheadTopCandidates) : workshopLookaheadTopCandidates);
+      const topCandidates = evaluations.slice(0, Math.min(crossLookaheadLimit, evaluations.length));
       let bestEvaluation = topCandidates[0];
       let bestLookaheadScore = -Infinity;
 
@@ -9462,7 +9565,7 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
         familyBandScore,
         trailingRemnantScore
       };
-      stripSimulationCache.set(stripSimulationKey, simulation);
+      setBoundedCache(stripSimulationCache, stripSimulationKey, simulation, 200);
       return simulation;
     };
 
@@ -9481,7 +9584,9 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
 
       if (sizesByArea.length === 0) return { hist, sizes: [] };
 
-      sizesByArea = sizesByArea.slice(0, target === 'production' ? (carpenterFirst ? 18 : 12) : 10);
+      const largeStripPool = candidates.length > 32;
+      const hugeStripPool = candidates.length > 64;
+      sizesByArea = sizesByArea.slice(0, hugeStripPool ? 5 : (largeStripPool ? 6 : (target === 'production' ? (carpenterFirst ? 12 : 10) : 8)));
       const maxS = Math.max(...candidates.map(p => primarySizeOfU(p)));
       if (!sizesByArea.includes(maxS) && maxS <= availablePrimaryU + EPSU) sizesByArea.push(maxS);
 
@@ -9489,19 +9594,29 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
 
       // "Stolarskie" pasy: pozwól na pas większy niż pojedyncza formatka,
       // aby można było ułożyć 2-3 różne wysokości/szerokości w stosie w tej samej kolumnie.
-      const comboBase = sizesByArea.slice(0, target === 'production' ? (carpenterFirst ? 10 : 7) : 6);
-      for (let i = 0; i < comboBase.length; i++) {
-        for (let j = i; j < comboBase.length; j++) {
-          const s2 = comboBase[i] + comboBase[j] + kerfU;
-          if (s2 <= availablePrimaryU + EPSU) sizesSet.add(Math.round(s2));
-          for (let k = j; k < comboBase.length; k++) {
-            const s3 = comboBase[i] + comboBase[j] + comboBase[k] + 2 * kerfU;
-            if (s3 <= availablePrimaryU + EPSU) sizesSet.add(Math.round(s3));
+      // Ograniczamy bazę kombinacji dla większych zleceń, aby uniknąć wybuchu O(m^3).
+      if (!hugeStripPool) {
+        const comboBase = sizesByArea.slice(0, largeStripPool ? 4 : (target === 'production' ? (carpenterFirst ? 5 : 4) : 4));
+        for (let i = 0; i < comboBase.length; i++) {
+          for (let j = i; j < comboBase.length; j++) {
+            const s2 = comboBase[i] + comboBase[j] + kerfU;
+            if (s2 <= availablePrimaryU + EPSU) sizesSet.add(Math.round(s2));
+            if (!largeStripPool) {
+              for (let k = j; k < comboBase.length; k++) {
+                const s3 = comboBase[i] + comboBase[j] + comboBase[k] + 2 * kerfU;
+                if (s3 <= availablePrimaryU + EPSU) sizesSet.add(Math.round(s3));
+              }
+            }
           }
         }
       }
 
-      const sizes = Array.from(sizesSet).filter(s => s > 0 && s <= availablePrimaryU + EPSU).sort((a, b) => b - a);
+      let sizes = Array.from(sizesSet).filter(s => s > 0 && s <= availablePrimaryU + EPSU).sort((a, b) => b - a);
+      if (hugeStripPool && sizes.length > 6) {
+        sizes = sizes.slice(0, 6);
+      } else if (largeStripPool && sizes.length > 12) {
+        sizes = sizes.slice(0, 12);
+      }
 
       return { hist, sizes };
     };
@@ -9639,7 +9754,7 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
       }
 
       evaluations.sort(compareStripCandidateScore);
-      stripEvaluationCache.set(stripEvaluationKey, evaluations);
+      setBoundedCache(stripEvaluationCache, stripEvaluationKey, evaluations, 100);
       return evaluations;
     };
 
@@ -9908,7 +10023,14 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
         }
       }
 
-      const topCandidates = orderedEvaluations.slice(0, Math.min(workshopLookaheadTopCandidates, orderedEvaluations.length));
+      if (candidates.length > 64) {
+        return orderedEvaluations[0];
+      }
+
+      const stripLookaheadLimit = candidates.length > 35
+        ? Math.min(2, workshopLookaheadTopCandidates)
+        : (candidates.length > 20 ? Math.min(3, workshopLookaheadTopCandidates) : workshopLookaheadTopCandidates);
+      const topCandidates = orderedEvaluations.slice(0, Math.min(stripLookaheadLimit, orderedEvaluations.length));
       let bestEvaluation = topCandidates[0];
       let bestLookaheadScore = -Infinity;
 
@@ -10335,8 +10457,10 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
         const mergedStrips = mergeCompatibleStrict2StageStrips(strips, firstStage, {
           toU, fromU, originXU, originYU, crossLimitU, kerfU, EPSU, isUsableWasteDims
         });
-        strips.length = 0;
-        strips.push(...mergedStrips);
+        if (mergedStrips !== strips) {
+          strips.length = 0;
+          strips.push(...mergedStrips);
+        }
 
         // Globalna optymalizacja orientacji poprzecznej (S2) wszystkich pasów naraz (DP 2-stanowe O(k)):
         // utrzymuje wspólne linie cięcia i ciągłość odpadów po jednej krawędzi bazowej zamiast obracać pasy osobno.
@@ -12020,6 +12144,7 @@ function optimizedMultiStrategy(itemsToPlace, sw, sh, kerf) {
       : (activeOptimizationProfile && activeOptimizationProfile.name ? activeOptimizationProfile.name : 'standard');
     const strictDeepMode = strictSearchMode === 'deep';
     const useDeepSearch = strictDeepMode && (target === 'production' || target === 'remnants' || target === 'waste');
+    const strictFastMode = strictSearchMode === 'fast';
     const allStrictVariantDefs = [
       {
         name: 'cutlist-core',
@@ -12029,26 +12154,28 @@ function optimizedMultiStrategy(itemsToPlace, sw, sh, kerf) {
           blockedPenaltyWeight: useDeepSearch ? 1.85 : 1.65,
           laneBonusWeight: useDeepSearch ? 1.72 : 1.48,
           familyBonusWeight: useDeepSearch ? 1.90 : 1.60,
-          stripBeamWidth: itemCount <= 24 ? 5 : 4,
-          stripBeamDepth: useDeepSearch ? 4 : 3,
-          stripBeamBranchLimit: 5,
+          deepMode: useDeepSearch,
+          stripBeamWidth: (strictFastMode || itemCount > 48) ? 1 : (itemCount <= 24 ? 3 : 2),
+          stripBeamDepth: (strictFastMode || itemCount > 24) ? 1 : 2,
+          stripBeamBranchLimit: (strictFastMode || itemCount > 48) ? 2 : 3,
           stripBeamFutureWeight: useDeepSearch ? 0.80 : 0.72,
-          subStripBeamWidth: itemCount <= 24 ? 5 : 4,
-          subStripBeamDepth: useDeepSearch ? 4 : 3,
-          subStripBeamBranchLimit: 5,
+          subStripBeamWidth: (strictFastMode || itemCount > 48) ? 1 : 2,
+          subStripBeamDepth: (useDeepSearch && itemCount <= 20) ? 2 : 1,
+          subStripBeamBranchLimit: (strictFastMode || itemCount > 48) ? 2 : 3,
           subStripBeamFutureWeight: useDeepSearch ? 0.82 : 0.74
         }
       },
       {
         name: 'balanced',
         options: {
-          stripBeamWidth: itemCount <= 24 ? 4 : 3,
-          stripBeamDepth: useDeepSearch ? 3 : 2,
-          stripBeamBranchLimit: itemCount <= 24 ? 4 : 3,
+          deepMode: useDeepSearch,
+          stripBeamWidth: (strictFastMode || itemCount > 48) ? 1 : (itemCount <= 24 ? 2 : 2),
+          stripBeamDepth: (strictFastMode || itemCount > 24) ? 1 : 2,
+          stripBeamBranchLimit: 2,
           stripBeamFutureWeight: useDeepSearch ? 0.68 : 0.58,
-          subStripBeamWidth: itemCount <= 24 ? 4 : 3,
-          subStripBeamDepth: useDeepSearch ? 3 : 2,
-          subStripBeamBranchLimit: itemCount <= 24 ? 4 : 3,
+          subStripBeamWidth: (strictFastMode || itemCount > 48) ? 1 : 2,
+          subStripBeamDepth: 1,
+          subStripBeamBranchLimit: 2,
           subStripBeamFutureWeight: useDeepSearch ? 0.70 : 0.60
         }
       },
@@ -12060,13 +12187,14 @@ function optimizedMultiStrategy(itemsToPlace, sw, sh, kerf) {
           blockedPenaltyWeight: useDeepSearch ? 1.40 : 1.28,
           laneBonusWeight: 1.28,
           familyBonusWeight: 1.05,
-          stripBeamWidth: itemCount <= 24 ? 5 : 4,
-          stripBeamDepth: useDeepSearch ? 3 : 2,
-          stripBeamBranchLimit: 4,
+          deepMode: useDeepSearch,
+          stripBeamWidth: (strictFastMode || itemCount > 48) ? 1 : (itemCount <= 24 ? 3 : 2),
+          stripBeamDepth: (strictFastMode || itemCount > 24) ? 1 : 2,
+          stripBeamBranchLimit: (strictFastMode || itemCount > 48) ? 2 : 3,
           stripBeamFutureWeight: useDeepSearch ? 0.74 : 0.64,
-          subStripBeamWidth: itemCount <= 24 ? 5 : 4,
-          subStripBeamDepth: useDeepSearch ? 3 : 2,
-          subStripBeamBranchLimit: 4,
+          subStripBeamWidth: (strictFastMode || itemCount > 48) ? 1 : 2,
+          subStripBeamDepth: 1,
+          subStripBeamBranchLimit: 2,
           subStripBeamFutureWeight: useDeepSearch ? 0.76 : 0.66
         }
       },
@@ -12078,13 +12206,14 @@ function optimizedMultiStrategy(itemsToPlace, sw, sh, kerf) {
           blockedPenaltyWeight: 1.18,
           laneBonusWeight: 1.08,
           familyBonusWeight: 1.55,
-          stripBeamWidth: itemCount <= 24 ? 4 : 3,
-          stripBeamDepth: 3,
-          stripBeamBranchLimit: 4,
+          deepMode: useDeepSearch,
+          stripBeamWidth: (strictFastMode || itemCount > 48) ? 1 : 2,
+          stripBeamDepth: (strictFastMode || itemCount > 24) ? 1 : 2,
+          stripBeamBranchLimit: 2,
           stripBeamFutureWeight: 0.66,
-          subStripBeamWidth: itemCount <= 24 ? 4 : 3,
-          subStripBeamDepth: 3,
-          subStripBeamBranchLimit: 4,
+          subStripBeamWidth: (strictFastMode || itemCount > 48) ? 1 : 2,
+          subStripBeamDepth: 1,
+          subStripBeamBranchLimit: 2,
           subStripBeamFutureWeight: 0.68
         }
       }
@@ -12098,13 +12227,14 @@ function optimizedMultiStrategy(itemsToPlace, sw, sh, kerf) {
           blockedPenaltyWeight: 0.90,
           laneBonusWeight: 0.92,
           familyBonusWeight: 0.90,
-          stripBeamWidth: itemCount <= 24 ? 3 : 2,
-          stripBeamDepth: 2,
-          stripBeamBranchLimit: 5,
+          deepMode: useDeepSearch,
+          stripBeamWidth: (strictFastMode || itemCount > 48) ? 1 : 2,
+          stripBeamDepth: (strictFastMode || itemCount > 24) ? 1 : 2,
+          stripBeamBranchLimit: 2,
           stripBeamFutureWeight: 0.52,
-          subStripBeamWidth: itemCount <= 24 ? 3 : 2,
-          subStripBeamDepth: 2,
-          subStripBeamBranchLimit: 5,
+          subStripBeamWidth: (strictFastMode || itemCount > 48) ? 1 : 2,
+          subStripBeamDepth: 1,
+          subStripBeamBranchLimit: 2,
           subStripBeamFutureWeight: 0.54
         }
       });
@@ -12337,7 +12467,9 @@ function optimizedMultiStrategy(itemsToPlace, sw, sh, kerf) {
       }).join(' | ');
       const chosenLabel = bestEntry ? `${bestEntry.variantName}/${bestEntry.firstStage}` : 'balanced/horizontal';
       console.log(`[strict 2-stage] Portfolio dla płyty ${sw}x${sh} (kerf=${kerf}, target=${target}): ${label} => wybrano ${chosenLabel}`);
-    } catch (_) {}
+    } catch (err) {
+      recordSolverDiagnostic('strict2StagePortfolio.log', err);
+    }
     return finishOptimizedStrategy(chosen);
   }
 
@@ -13572,7 +13704,9 @@ function disposeSolverWorkerBootstrapUrl() {
   if (!solverWorkerCachedBootstrapUrl || typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
   try {
     URL.revokeObjectURL(solverWorkerCachedBootstrapUrl);
-  } catch (_) {}
+  } catch (err) {
+    recordSolverDiagnostic('disposeSolverWorkerBootstrapUrl.revoke', err);
+  }
   solverWorkerCachedBootstrapUrl = '';
 }
 
@@ -13687,7 +13821,9 @@ function disposeReusableFormatkiSolverWorker() {
   if (!solverWorkerReusableInstance) return;
   try {
     solverWorkerReusableInstance.terminate();
-  } catch (_) {}
+  } catch (err) {
+    recordSolverDiagnostic('disposeReusableFormatkiSolverWorker.terminate', err);
+  }
   solverWorkerReusableInstance = null;
   solverWorkerReusableBusy = false;
 }
@@ -13707,7 +13843,9 @@ function cleanupFormatkiSolverWorker(worker) {
   }
   try {
     worker.terminate();
-  } catch (_) {}
+  } catch (err) {
+    recordSolverDiagnostic('cleanupFormatkiSolverWorker.terminate', err);
+  }
 }
 
 function resetFormatkiSolverWorkerAfterFailure(worker) {
@@ -14804,7 +14942,9 @@ function repackItemsOnPlacedSheet(itemsForSheet, templateSheet, kerf, options = 
         applyPlacedSheetSourceMeta(exactSheet, templateSheet);
         finalPackedSheet = exactSheet;
       }
-    } catch (_) {}
+    } catch (err) {
+      recordSolverDiagnostic('localRepack.exactGuillotineTail', err);
+    }
   }
   return rememberSolverCacheEntry(solverLocalRepackResultCache, localRepackCacheKey, finalPackedSheet, SOLVER_RESULT_CACHE_LIMIT);
 }
@@ -15733,8 +15873,27 @@ function normalizeSheetOrientationForBaseEdge(sheet, kerf = 0) {
   const sh = roundDim(Number(sheet.sheetH) || 0);
   const kerfFallback = Math.max(0, Number(sheet.kerfMm != null ? sheet.kerfMm : kerf) || 0);
   const trimMm = roundDim(Math.max(0, Number(sheet.trimMm != null ? sheet.trimMm : (typeof sheetTrimMm !== 'undefined' ? sheetTrimMm : 0)) || 0));
-  const usableW = Math.max(0, sw - 2 * trimMm);
-  const usableH = Math.max(0, sh - 2 * trimMm);
+  const rawTrimPerEdge = (sheet && sheet.trimPerEdge && typeof sheet.trimPerEdge === 'object')
+    ? sheet.trimPerEdge
+    : (typeof sheetTrimPerEdge !== 'undefined' && sheetTrimPerEdge && typeof sheetTrimPerEdge === 'object' ? sheetTrimPerEdge : null);
+  const trimObj = (typeof normalizeTrimPerEdge === 'function')
+    ? normalizeTrimPerEdge(rawTrimPerEdge, trimMm)
+    : { l: trimMm, r: trimMm, t: trimMm, b: trimMm };
+  const tL = Math.max(0, Number(trimObj.l) || 0);
+  const tR = Math.max(0, Number(trimObj.r) || 0);
+  const tT = Math.max(0, Number(trimObj.t) || 0);
+  const tB = Math.max(0, Number(trimObj.b) || 0);
+  const innerX0 = tL;
+  const innerX1 = Math.max(tL, sw - tR);
+  const innerY0 = tT;
+  const innerY1 = Math.max(tT, sh - tB);
+  const usableW = Math.max(0, innerX1 - innerX0);
+  const usableH = Math.max(0, innerY1 - innerY0);
+  // Suma osi odbicia: dla równego obrzynu (L=R, T=B) równa dokładnie sw / sh;
+  // dla asymetrycznego (L≠R lub T≠B) odbija wewnątrz [tL, sw-tR] × [tT, sh-tB],
+  // nie przesuwając formatek na zakazany margines kroków isTrim.
+  const reflectSumX = innerX0 + innerX1;
+  const reflectSumY = innerY0 + innerY1;
 
   const flipEdges = (edges) => {
     if (!edges || typeof edges !== 'object') return edges;
@@ -15746,9 +15905,9 @@ function normalizeSheetOrientationForBaseEdge(sheet, kerf = 0) {
     if (!r || typeof r !== 'object') return r;
     const next = { ...r };
     if (flipY) {
-      next.y = roundDim(Math.max(0, sh - ((Number(r.y) || 0) + (Number(r.h) || 0))));
+      next.y = roundDim(Math.max(innerY0, Math.min(innerY1 - (Number(r.h) || 0), reflectSumY - ((Number(r.y) || 0) + (Number(r.h) || 0)))));
     } else {
-      next.x = roundDim(Math.max(0, sw - ((Number(r.x) || 0) + (Number(r.w) || 0))));
+      next.x = roundDim(Math.max(innerX0, Math.min(innerX1 - (Number(r.w) || 0), reflectSumX - ((Number(r.x) || 0) + (Number(r.w) || 0)))));
     }
     if (r.edges) next.edges = flipEdges(r.edges);
     return next;
@@ -15767,9 +15926,9 @@ function normalizeSheetOrientationForBaseEdge(sheet, kerf = 0) {
     if (!rect || typeof rect !== 'object') return rect;
     const next = { ...rect };
     if (flipY) {
-      next.y = roundDim(Math.max(0, sh - ((Number(rect.y) || 0) + (Number(rect.h) || 0))));
+      next.y = roundDim(Math.max(0, Math.min(sh - (Number(rect.h) || 0), reflectSumY - ((Number(rect.y) || 0) + (Number(rect.h) || 0)))));
     } else {
-      next.x = roundDim(Math.max(0, sw - ((Number(rect.x) || 0) + (Number(rect.w) || 0))));
+      next.x = roundDim(Math.max(0, Math.min(sw - (Number(rect.w) || 0), reflectSumX - ((Number(rect.x) || 0) + (Number(rect.w) || 0)))));
     }
     return next;
   };
@@ -15783,7 +15942,7 @@ function normalizeSheetOrientationForBaseEdge(sheet, kerf = 0) {
         || (Math.max(0, parseFloat(typeof usableWasteMinH !== 'undefined' ? usableWasteMinH : 0) || 0) > 0);
       sheet.wastes = sheet.wastes.map(w => {
         if (!w || typeof w !== 'object') return w;
-        const isBottomWaste = (w.y + w.h) >= sh - 1;
+        const isBottomWaste = (w.y + w.h) >= innerY1 - 1;
         const usable = hasExplicitUsableThreshold
           ? isUsableWasteDims(w.w, w.h)
           : ((!isBottomWaste && w.w >= usableWidthThreshold && w.h >= 20) || (Math.min(w.w, w.h) >= 150 && w.w * w.h >= 60000));
@@ -15836,7 +15995,7 @@ function normalizeSheetOrientationForBaseEdge(sheet, kerf = 0) {
     sheet.strict2Stage = { ...sheet.strict2Stage, strips: nextStrips };
   }
 
-  // Odbij kroki cięcia z dokładnym przesunięciem szerokości rzazu (blade band [pos, pos+gap] -> [L-(pos+gap), L-pos])
+  // Odbij kroki cięcia z dokładnym przesunięciem szerokości rzazu (blade band [pos, pos+gap] -> [sum-(pos+gap), sum-pos])
   const inferStepGap = (s, span) => {
     const pSpan = Number(span);
     const cSz = Number(s.cutSizeMm);
@@ -15854,24 +16013,24 @@ function normalizeSheetOrientationForBaseEdge(sheet, kerf = 0) {
     if (flipY) {
       if (copy.direction === 'horizontal') {
         const gap = inferStepGap(copy, copy.panelH);
-        copy.position = roundDim(Math.max(0, Math.min(sh, sh - ((Number(copy.position) || 0) + gap))));
+        copy.position = roundDim(Math.max(innerY0, Math.min(innerY1, reflectSumY - ((Number(copy.position) || 0) + gap))));
         copy.cutSide = copy.cutSide === 'far' ? 'near' : (copy.cutSide === 'near' ? 'far' : copy.cutSide);
       } else if (copy.direction === 'vertical' && copy.startMm != null && copy.endMm != null) {
         const s0 = Number(copy.startMm) || 0;
         const s1 = Number(copy.endMm) || 0;
-        copy.startMm = roundDim(Math.max(0, sh - Math.max(s0, s1)));
-        copy.endMm = roundDim(Math.min(sh, sh - Math.min(s0, s1)));
+        copy.startMm = roundDim(Math.max(innerY0, Math.min(innerY1, reflectSumY - Math.max(s0, s1))));
+        copy.endMm = roundDim(Math.max(innerY0, Math.min(innerY1, reflectSumY - Math.min(s0, s1))));
       }
     } else {
       if (copy.direction === 'vertical') {
         const gap = inferStepGap(copy, copy.panelW);
-        copy.position = roundDim(Math.max(0, Math.min(sw, sw - ((Number(copy.position) || 0) + gap))));
+        copy.position = roundDim(Math.max(innerX0, Math.min(innerX1, reflectSumX - ((Number(copy.position) || 0) + gap))));
         copy.cutSide = copy.cutSide === 'far' ? 'near' : (copy.cutSide === 'near' ? 'far' : copy.cutSide);
       } else if (copy.direction === 'horizontal' && copy.startMm != null && copy.endMm != null) {
         const s0 = Number(copy.startMm) || 0;
         const s1 = Number(copy.endMm) || 0;
-        copy.startMm = roundDim(Math.max(0, sw - Math.max(s0, s1)));
-        copy.endMm = roundDim(Math.min(sw, sw - Math.min(s0, s1)));
+        copy.startMm = roundDim(Math.max(innerX0, Math.min(innerX1, reflectSumX - Math.max(s0, s1))));
+        copy.endMm = roundDim(Math.max(innerX0, Math.min(innerX1, reflectSumX - Math.min(s0, s1))));
       }
     }
     return copy;
@@ -17454,53 +17613,62 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
   }
 
   // Addytywny kandydat wieloarkuszowy: dokładny 1D Strip Knapsack DP (dla zleceń powtarzalnych, do 24 grup)
-  try {
-    const exactPatternCandidate = runExactPatternMultiSheetPass(sortedItems, sortedSheets, kerf, effectiveTrimMm, optimizationDeadlineMs);
-    if (exactPatternCandidate) {
-      exactPatternCandidate.requestedOptimizationMode = profile.requestedMode;
-      exactPatternCandidate.resolvedOptimizationMode = profile.resolvedMode;
-      exactPatternCandidate.optimizationProfileName = profile.name;
-      evaluatedCandidates.push(exactPatternCandidate);
-      bestResult = compareStrict2StageResults(bestResult, exactPatternCandidate);
+  if (!adaptiveHugeProblem && !isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
+    try {
+      const exactPatternCandidate = runExactPatternMultiSheetPass(sortedItems, sortedSheets, kerf, effectiveTrimMm, optimizationDeadlineMs);
+      if (exactPatternCandidate) {
+        exactPatternCandidate.requestedOptimizationMode = profile.requestedMode;
+        exactPatternCandidate.resolvedOptimizationMode = profile.resolvedMode;
+        exactPatternCandidate.optimizationProfileName = profile.name;
+        evaluatedCandidates.push(exactPatternCandidate);
+        bestResult = compareStrict2StageResults(bestResult, exactPatternCandidate);
+      }
+    } catch (e) {
+      recordSolverDiagnostic('exact-1d-pattern-dp', e);
+      console.warn('[exact-1d-pattern-dp] błąd:', e && e.message ? e.message : e);
     }
-  } catch (e) {
-    console.warn('[exact-1d-pattern-dp] błąd:', e && e.message ? e.message : e);
   }
 
   // Addytywny kandydat Gilmore–Gomory / Dual-Price Column Generation (czysty JS, działa też offline)
-  try {
-    const cgCandidate = runColumnGenerationMultiSheetPass(sortedItems, sortedSheets, kerf, effectiveTrimMm, optimizationDeadlineMs);
-    if (cgCandidate) {
-      cgCandidate.requestedOptimizationMode = profile.requestedMode;
-      cgCandidate.resolvedOptimizationMode = profile.resolvedMode;
-      cgCandidate.optimizationProfileName = profile.name;
-      evaluatedCandidates.push(cgCandidate);
-      bestResult = compareStrict2StageResults(bestResult, cgCandidate);
+  if (!adaptiveHugeProblem && !isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
+    try {
+      const cgCandidate = runColumnGenerationMultiSheetPass(sortedItems, sortedSheets, kerf, effectiveTrimMm, optimizationDeadlineMs);
+      if (cgCandidate) {
+        cgCandidate.requestedOptimizationMode = profile.requestedMode;
+        cgCandidate.resolvedOptimizationMode = profile.resolvedMode;
+        cgCandidate.optimizationProfileName = profile.name;
+        evaluatedCandidates.push(cgCandidate);
+        bestResult = compareStrict2StageResults(bestResult, cgCandidate);
+      }
+    } catch (e) {
+      recordSolverDiagnostic('column-gen-dual', e);
+      console.warn('[column-gen-dual] błąd:', e && e.message ? e.message : e);
     }
-  } catch (e) {
-    console.warn('[column-gen-dual] błąd:', e && e.message ? e.message : e);
   }
 
   // Addytywny kandydat LP Two-Phase Simplex Gilmore–Gomory (jednolite I mieszane pule arkuszy, do 64 grup)
-  try {
-    const lpCandidate = runLpColumnGenerationMultiSheetPass(sortedItems, sortedSheets, kerf, effectiveTrimMm, optimizationDeadlineMs);
-    if (lpCandidate) {
-      lpCandidate.requestedOptimizationMode = profile.requestedMode;
-      lpCandidate.resolvedOptimizationMode = profile.resolvedMode;
-      lpCandidate.optimizationProfileName = profile.name;
-      evaluatedCandidates.push(lpCandidate);
-      if (lpCandidate.lpLowerBoundSheets > (lowerBounds.lowerBoundSheets || 0) && lpCandidate.lpLowerBoundSheets <= sortedSheets.length) {
-        lowerBounds.lpLowerBoundSheets = lpCandidate.lpLowerBoundSheets;
+  if (!adaptiveHugeProblem && !isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
+    try {
+      const lpCandidate = runLpColumnGenerationMultiSheetPass(sortedItems, sortedSheets, kerf, effectiveTrimMm, optimizationDeadlineMs);
+      if (lpCandidate) {
+        lpCandidate.requestedOptimizationMode = profile.requestedMode;
+        lpCandidate.resolvedOptimizationMode = profile.resolvedMode;
+        lpCandidate.optimizationProfileName = profile.name;
+        evaluatedCandidates.push(lpCandidate);
+        if (lpCandidate.lpLowerBoundSheets > (lowerBounds.lowerBoundSheets || 0) && lpCandidate.lpLowerBoundSheets <= sortedSheets.length) {
+          lowerBounds.lpLowerBoundSheets = lpCandidate.lpLowerBoundSheets;
+        }
+        bestResult = compareStrict2StageResults(bestResult, lpCandidate);
       }
-      bestResult = compareStrict2StageResults(bestResult, lpCandidate);
+    } catch (e) {
+      recordSolverDiagnostic('lp-colgen-simplex', e);
+      console.warn('[lp-colgen-simplex] błąd:', e && e.message ? e.message : e);
     }
-  } catch (e) {
-    console.warn('[lp-colgen-simplex] błąd:', e && e.message ? e.message : e);
   }
 
   // Hybrydowy kandydat globalny: pełny wieloarkuszowy cutlistGuillotinePack (90 kombinacji sort×fit×split)
   // dla jednolitych ORAZ mieszanych wymiarów płyt (wyłącznie poza ścisłym trybem strict-2stage).
-  if (!panelSawStrict2Stage) {
+  if (!panelSawStrict2Stage && !isSolverTimeBudgetExpired(optimizationDeadlineMs) && sortedItems.length <= 450) {
     try {
       const firstSheetDef = sortedSheets[0];
       const allUniformSheets = firstSheetDef && sortedSheets.every(s =>
@@ -17699,7 +17867,10 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
   if (bestResult && Array.isArray(bestResult.sheets) && bestResult.sheets.length >= 2 && !adaptiveHugeProblem && !isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
     const alnsRounds = (explicitDeepMode && (bestResult.skipped || 0) > 0) ? 2 : 1;
     for (let alnsRound = 0; alnsRound < alnsRounds; alnsRound++) {
-      if (isSolverTimeBudgetExpired(optimizationDeadlineMs)) break;
+      if (isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
+        optimizationTimeBudgetReached = true;
+        break;
+      }
       try {
         const alnsIterations = explicitDeepMode ? 18 : (profile.resolvedMode === 'fast' ? 6 : 10);
         const alnsImproved = runAlnsMultiSheetImprovement(bestResult, sortedItems, sortedSheets, kerf, {
@@ -17726,9 +17897,26 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
           break;
         }
       } catch (e) {
+        recordSolverDiagnostic('alns', e);
         console.warn('[alns] błąd:', e && e.message ? e.message : e);
         break;
       }
+    }
+  }
+
+  // Gwarancja awaryjna: jeśli wszystkie wcześniejsze etapy przekroczyły budżet albo zwróciły null,
+  // uruchom pojedynczy szybki przebieg bazowy, żeby duże zlecenie nigdy nie wróciło puste.
+  if (!bestResult && sortedItems.length > 0 && sortedSheets.length > 0) {
+    try {
+      const emergencyCandidate = runGreedyMultiSheetPass(sortedItems, sortedSheets, kerf);
+      emergencyCandidate.searchKey = 'emergency-greedy-fallback';
+      emergencyCandidate.requestedOptimizationMode = profile.requestedMode;
+      emergencyCandidate.resolvedOptimizationMode = profile.resolvedMode;
+      emergencyCandidate.optimizationProfileName = profile.name;
+      bestResult = summarizeOptimizationResult(emergencyCandidate, sheetTypes.length);
+      optimizationTimeBudgetReached = true;
+    } catch (e) {
+      recordSolverDiagnostic('emergency-greedy-fallback', e);
     }
   }
 
@@ -17759,11 +17947,18 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
     lowerBounds.lowerBoundSheets > 0 &&
     (finalResult.usedSheetsCount || 0) === lowerBounds.lowerBoundSheets
   );
+  finalResult.optimalityStatus = finalResult.isProvenOptimalSheetCount
+    ? 'proven-optimal'
+    : (optimizationTimeBudgetReached
+      ? 'heuristic-budget-limited'
+      : ((finalResult.skipped || 0) > 0 ? 'heuristic-incomplete' : 'heuristic'));
   if (finalResult && Array.isArray(finalResult.sheets)) {
     for (const sh of finalResult.sheets) {
       try {
         normalizeSheetOrientationForBaseEdge(sh, kerf);
-      } catch (_) {}
+      } catch (err) {
+        recordSolverDiagnostic('normalizeSheetOrientationForBaseEdge', err);
+      }
     }
   }
   recordOptimizationTiming('optimizeForMultipleSheets', getSolverNowMs() - optimizeStartedAt);
@@ -17778,7 +17973,9 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
       if (profileLabel) console.log(`Profil optymalizacji: ${profileLabel}`);
       if (finalResult.searchKey) console.log(`Wybrany przebieg optymalizacji: ${finalResult.searchKey}`);
       if (finalResult.optimizationTiming) console.log('Timingi optymalizacji:', finalResult.optimizationTiming);
-    } catch (_) {}
+    } catch (err) {
+      recordSolverDiagnostic('optimizeForMultipleSheets.log', err);
+    }
   }
 
   return finalResult;
@@ -19278,7 +19475,9 @@ function drawPlaceholder(){
     svg.style.userSelect = 'none';
     svg.style.webkitUserSelect = 'none';
     svg.style.msUserSelect = 'none';
-  } catch (_) {}
+  } catch (err) {
+    recordSolverDiagnostic('drawSheet.userSelect', err);
+  }
   
   // PROFESJONALNE: Użyj tych samych zasad co drawSheet dla spójności
   const container = svg.parentElement;
@@ -20825,7 +21024,9 @@ function moveRectBetweenSheets(fromSheetIndex, toSheetIndex, rectId) {
       rebuildFreeRectsFromRects(toSheet, kerf);
       calculateWastes(fromSheet, kerf);
       calculateWastes(toSheet, kerf);
-    } catch (_) {}
+    } catch (err) {
+      recordSolverDiagnostic('moveItemBetweenSheets.rebuild', err);
+    }
   };
 
   const prevFromMeta = new Map(snapshotFrom.rects.map(r => [r.id, r]));
@@ -22700,7 +22901,9 @@ document.addEventListener('keydown', handleDocumentKeyDownForItemOptions, false)
       .then(function (r) { return r.ok ? r.text() : ''; })
       .then(function (src) { if (src) window.__optimizerEngineSource = src; })
       .catch(function () {});
-  } catch (_) {}
+  } catch (err) {
+    recordSolverDiagnostic('prefetchWorkerSource', err);
+  }
 
   window.hasValidCalculationInputsForGate = function () {
     try {
