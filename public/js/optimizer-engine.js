@@ -6604,7 +6604,7 @@ function getSolverFamilyPriority(source) {
 
 function isCarpenterFirstOptimizationTarget(targetName = null) {
   const normalizedTarget = normalizeOptimizationTarget(targetName == null ? getOptimizationTarget() : targetName);
-  return !!panelSawStrict2Stage && normalizedTarget === 'production';
+  return normalizedTarget === 'production';
 }
 
 function computeCarpenterPreferenceSnapshot(result) {
@@ -7084,12 +7084,16 @@ function isWorkshopQualityNotWorse(reference, candidate) {
 function preferStrictResultWithWorkshopGuard(reference, candidate) {
   if (!reference) return candidate;
   if (!candidate) return reference;
+  const refSkipped = reference.skipped || 0;
+  const candSkipped = candidate.skipped || 0;
+  // Dopuszczalność (więcej ułożonych formatek) ma zawsze bezwzględny priorytet nad estetyką warsztatową.
+  if (candSkipped !== refSkipped) {
+    return candSkipped < refSkipped ? candidate : reference;
+  }
   if (isCarpenterFirstOptimizationTarget()) {
     const refSheets = Array.isArray(reference.sheets) ? reference.sheets.length : (reference.usedSheetsCount || 0);
     const candSheets = Array.isArray(candidate.sheets) ? candidate.sheets.length : (candidate.usedSheetsCount || 0);
-    const refSkipped = reference.skipped || 0;
-    const candSkipped = candidate.skipped || 0;
-    if (refSheets === candSheets && refSkipped === candSkipped) {
+    if (refSheets === candSheets) {
       const carpenterPreference = compareCarpenterPreference(reference, candidate);
       if (carpenterPreference > 0) return candidate;
       if (carpenterPreference < 0) return reference;
@@ -14856,6 +14860,388 @@ function normalizeSheetOrientationForBaseEdge(sheet, kerf = 0) {
   return true;
 }
 
+// Wieloarkuszowy przebieg rekurencyjnej gilotyny CutList (90 kombinacji sort×fit×split na arkusz)
+// obsługujący mieszane wymiary płyt (np. całe płyty + połówki/ćwiartki).
+function cutlistGuillotineMultiSheetMixedPack(itemsToPlace, sheetsOrder, kerf, options = {}) {
+  const validItems = Array.isArray(itemsToPlace) ? itemsToPlace.slice() : [];
+  const validSheets = Array.isArray(sheetsOrder) ? sheetsOrder.filter(s => s && (Number(s.w) || 0) > 0 && (Number(s.h) || 0) > 0) : [];
+  if (validItems.length === 0 || validSheets.length === 0) {
+    return { sheets: [], skipped: validItems.length, cutlistPass: '' };
+  }
+
+  const preferredFirstCut = normalizeFirstCutDirection(options.firstCutDirection != null ? options.firstCutDirection : getFirstCutDirection());
+  const packTarget = normalizeOptimizationTarget(options.target != null ? options.target : getOptimizationTarget());
+  const consumedIndexes = new Set();
+  const placedIds = new Set();
+  const packedSheets = [];
+  const passDescriptions = [];
+
+  const packSingleSheetCandidate = (remainingItems, sheetDef) => {
+    const raw = cutlistGuillotinePack(remainingItems, sheetDef.w, sheetDef.h, kerf, {
+      maxSheets: 1,
+      firstCutDirection: preferredFirstCut,
+      target: packTarget
+    });
+    const sh = raw && Array.isArray(raw.sheets) ? raw.sheets[0] : null;
+    if (!sh || !Array.isArray(sh.rects) || sh.rects.length === 0) return null;
+    sh.strategy = 'cutlist-freerect';
+    sh.solverFamily = 'cutlist';
+    if (sheetDef.id != null) sh.sourceSheetId = sheetDef.id;
+    if (sheetDef.name) sh.sourceSheetName = sheetDef.name;
+    if (sheetDef.type) sh.sourceSheetType = sheetDef.type;
+    sh.sourceSheetDims = `${sheetDef.w}×${sheetDef.h}`;
+    calculateWastes(sh, kerf);
+    rebuildCutPlanFromLayout(sh);
+    if (validateSheetPhysicalFeasibility(sh, kerf, { requireGuillotinePlan: true }).length > 0) return null;
+    const summary = summarizeOptimizationResult({
+      sheets: [sh],
+      skipped: Math.max(0, remainingItems.length - sh.rects.length)
+    }, 1);
+    return { sheet: sh, summary, description: raw.cutlistPass || 'multi' };
+  };
+
+  while (placedIds.size < validItems.length) {
+    const remainingItems = validItems.filter(it => !placedIds.has(it.id));
+    if (remainingItems.length === 0) break;
+
+    const availableEntries = validSheets
+      .map((sheet, index) => ({ sheet, index }))
+      .filter(entry => !consumedIndexes.has(entry.index));
+    if (availableEntries.length === 0) break;
+
+    const remainingArea = remainingItems.reduce((sum, it) => sum + ((it.w || 0) * (it.h || 0)), 0);
+    const largestAvailArea = availableEntries.reduce((mx, entry) => Math.max(mx, (entry.sheet.w || 0) * (entry.sheet.h || 0)), 0);
+    const tailLike = remainingItems.length <= 8
+      || availableEntries.length <= 3
+      || (largestAvailArea > 0 && remainingArea <= largestAvailArea * 0.65);
+
+    let chosen = null;
+    if (tailLike) {
+      const seenDims = new Set();
+      let bestEntry = null;
+      for (const entry of availableEntries) {
+        const dimKey = `${entry.sheet.w}x${entry.sheet.h}`;
+        if (seenDims.has(dimKey)) continue;
+        seenDims.add(dimKey);
+        const packed = packSingleSheetCandidate(remainingItems, entry.sheet);
+        if (!packed) continue;
+        if (!bestEntry || compareStrict2StageResults(bestEntry.summary, packed.summary) === packed.summary) {
+          bestEntry = { ...packed, index: entry.index };
+        }
+      }
+      chosen = bestEntry;
+    }
+
+    if (!chosen) {
+      for (const entry of availableEntries) {
+        const packed = packSingleSheetCandidate(remainingItems, entry.sheet);
+        if (!packed) continue;
+        chosen = { ...packed, index: entry.index };
+        break;
+      }
+    }
+
+    if (!chosen) break;
+    packedSheets.push(chosen.sheet);
+    passDescriptions.push(chosen.description);
+    consumedIndexes.add(chosen.index);
+    for (const rect of chosen.sheet.rects) placedIds.add(rect.id);
+  }
+
+  return {
+    sheets: packedSheets,
+    skipped: Math.max(0, validItems.length - placedIds.size),
+    cutlistPass: passDescriptions.join(' | ')
+  };
+}
+
+// Komercyjny przebieg ratunkowy dla pominiętych formatek:
+// 1) Próba użycia nieużytych płyt z puli,
+// 2) Globalny restart "skipped-first" (najpierw nieułożone formatki),
+// 3) Bezpośrednie dopakowanie do istniejącej płyty (repack),
+// 4) Łańcuch wymiany 1-za-1 (wyrzucenie mniejszego elementu na inną płytę i wstawienie brakującego),
+// 5) Przepakowanie pary płyt razem z brakującą formatką.
+function tryRescueSkippedItemsAcrossSheets(baseResult, allItems, allSheetTypes, kerf, options = {}) {
+  if (!baseResult || (baseResult.skipped || 0) <= 0 || !Array.isArray(allItems) || allItems.length === 0) {
+    return baseResult;
+  }
+
+  const timeBudgetDeadlineMs = Number(options && options.timeBudgetDeadlineMs);
+  const hasDeadline = Number.isFinite(timeBudgetDeadlineMs);
+  const isExpired = () => hasDeadline && isSolverTimeBudgetExpired(timeBudgetDeadlineMs);
+  const packTarget = normalizeOptimizationTarget(options && options.target != null ? options.target : getOptimizationTarget());
+  const originalSheetsCount = baseResult.originalSheetsCount || (Array.isArray(allSheetTypes) ? allSheetTypes.length : 0);
+  const idToItem = new Map(allItems.map(item => [item.id, item]));
+  const trim = roundDim(Math.max(0, Number(typeof sheetTrimMm !== 'undefined' ? sheetTrimMm : 0) || 0));
+
+  let working = summarizeOptimizationResult(baseResult, originalSheetsCount);
+
+  const getSkippedFromResult = (res) => {
+    const placedIds = new Set();
+    for (const sh of (res && Array.isArray(res.sheets) ? res.sheets : [])) {
+      for (const r of (sh && Array.isArray(sh.rects) ? sh.rects : [])) placedIds.add(r.id);
+    }
+    return allItems
+      .filter(it => it && !placedIds.has(it.id))
+      .sort((a, b) => (b.w * b.h) - (a.w * a.h) || Math.max(b.w, b.h) - Math.max(a.w, a.h));
+  };
+
+  const countSkippedFromSheets = (sheetsList) => {
+    const placedIds = new Set();
+    for (const sh of (sheetsList || [])) {
+      for (const r of (sh && Array.isArray(sh.rects) ? sh.rects : [])) placedIds.add(r.id);
+    }
+    return Math.max(0, allItems.length - placedIds.size);
+  };
+
+  const isFeasibleCandidateSheets = (sheetsList) => {
+    if (!Array.isArray(sheetsList)) return false;
+    if (panelSawStrict2Stage) {
+      return validateStrict2StageSheets(sheetsList, kerf).length === 0;
+    }
+    return sheetsList.every(sh => {
+      if (!sh || !Array.isArray(sh.rects) || sh.rects.length === 0) return true;
+      return validateSheetPhysicalFeasibility(sh, kerf, { requireGuillotinePlan: true }).length === 0;
+    });
+  };
+
+  const adoptIfBetter = (sheetsList, searchKey) => {
+    if (!isFeasibleCandidateSheets(sheetsList)) return false;
+    const skippedCount = countSkippedFromSheets(sheetsList);
+    if (skippedCount > (working.skipped || 0)) return false;
+    const candidate = summarizeOptimizationResult({
+      ...working,
+      sheets: sheetsList,
+      skipped: skippedCount,
+      searchKey: searchKey || working.searchKey || 'rescue'
+    }, originalSheetsCount);
+    candidate.searchKey = searchKey || candidate.searchKey;
+    const winner = compareStrict2StageResults(working, candidate);
+    if (winner === candidate && (skippedCount < (working.skipped || 0) || candidate !== working)) {
+      const prevSkipped = working.skipped || 0;
+      if (skippedCount < prevSkipped || isWorkshopQualityNotWorse(working, candidate)) {
+        working = candidate;
+        return skippedCount < prevSkipped;
+      }
+    }
+    return false;
+  };
+
+  const getUsableSheetArea = (sh) => Math.max(0, (sh.sheetW || 0) - 2 * trim) * Math.max(0, (sh.sheetH || 0) - 2 * trim);
+  const getUsedArea = (sh) => (Array.isArray(sh && sh.rects) ? sh.rects : []).reduce((s, r) => s + (r.w || 0) * (r.h || 0), 0);
+
+  // 1) Nieużyte płyty z puli (np. pozostała ćwiartka/płyta)
+  if (!isExpired() && Array.isArray(allSheetTypes) && allSheetTypes.length > 0) {
+    let skipped = getSkippedFromResult(working);
+    const usedIds = new Set((working.sheets || []).map(sh => sh && sh.sourceSheetId).filter(id => id != null));
+    const unusedSheets = allSheetTypes.filter(s => s && !usedIds.has(s.id)).sort((a, b) => (a.w * a.h) - (b.w * b.h));
+    if (skipped.length > 0 && unusedSheets.length > 0) {
+      let currentSheets = working.sheets.slice();
+      for (const unused of unusedSheets) {
+        if (isExpired() || skipped.length === 0) break;
+        const packed = optimizedMultiStrategy(skipped, unused.w, unused.h, kerf);
+        const sh = packed && Array.isArray(packed.sheets) ? packed.sheets[0] : null;
+        if (!sh || !Array.isArray(sh.rects) || sh.rects.length === 0) continue;
+        sh.sourceSheetId = unused.id;
+        sh.sourceSheetName = unused.name;
+        sh.sourceSheetDims = `${unused.w}×${unused.h}`;
+        sh.sourceSheetType = unused.type;
+        const nextSheets = currentSheets.concat(sh);
+        if (adoptIfBetter(nextSheets, `${working.searchKey || 'rescue'}|unused-sheet`)) {
+          currentSheets = working.sheets.slice();
+          skipped = getSkippedFromResult(working);
+        }
+      }
+    }
+  }
+
+  // 2) Globalny restart "skipped-first": umieść pominięte formatki jako pierwsze na liście
+  if (!isExpired() && (working.skipped || 0) > 0 && Array.isArray(allSheetTypes) && allSheetTypes.length > 0) {
+    const skipped = getSkippedFromResult(working);
+    const skippedIds = new Set(skipped.map(it => it.id));
+    const restAreaDesc = allItems.filter(it => !skippedIds.has(it.id)).sort((a, b) => (b.w * b.h) - (a.w * a.h) || Math.max(b.w, b.h) - Math.max(a.w, a.h));
+    const restMaxSideDesc = allItems.filter(it => !skippedIds.has(it.id)).sort((a, b) => Math.max(b.w, b.h) - Math.max(a.w, a.h) || (b.w * b.h) - (a.w * a.h));
+    const rescueItemOrders = [
+      { name: 'skipped-first-area', items: skipped.concat(restAreaDesc) },
+      { name: 'skipped-first-maxside', items: skipped.concat(restMaxSideDesc) }
+    ];
+    const rescueSheetOrders = buildSheetOrderVariants(allSheetTypes).slice(0, 2);
+    for (const itemOrder of rescueItemOrders) {
+      if (isExpired() || (working.skipped || 0) === 0) break;
+      for (const sheetOrder of rescueSheetOrders) {
+        if (isExpired() || (working.skipped || 0) === 0) break;
+        const cand = runGreedyMultiSheetPass(itemOrder.items, sheetOrder.sheets, kerf);
+        if (cand && Array.isArray(cand.sheets) && cand.sheets.length > 0) {
+          adoptIfBetter(cand.sheets, `rescue|${itemOrder.name}|${sheetOrder.name}`);
+        }
+      }
+    }
+  }
+
+  // 3) Bezpośrednie dopakowanie brakującej formatki na istniejące płyty (repack)
+  let guardIter = 0;
+  while (!isExpired() && (working.skipped || 0) > 0 && guardIter < 4) {
+    guardIter++;
+    let reduced = false;
+    const skipped = getSkippedFromResult(working).slice(0, 6);
+    for (const sItem of skipped) {
+      if (isExpired()) break;
+      const sArea = (sItem.w || 0) * (sItem.h || 0);
+      const sheetOrder = working.sheets
+        .map((sh, idx) => ({ sh, idx, free: getUsableSheetArea(sh) - getUsedArea(sh) }))
+        .filter(e => e.free + 1 >= sArea)
+        .sort((a, b) => b.free - a.free);
+
+      for (const entry of sheetOrder) {
+        if (isExpired()) break;
+        const sheetItems = getPlacedSheetItems(entry.sh.rects, idToItem);
+        if (sheetItems.length !== (entry.sh.rects || []).length || sheetItems.length > 56) continue;
+        const packed = repackItemsOnPlacedSheet([sItem].concat(sheetItems), entry.sh, kerf, options);
+        if (!packed) continue;
+        const nextSheets = working.sheets.slice();
+        nextSheets[entry.idx] = packed;
+        if (adoptIfBetter(nextSheets, `${working.searchKey || 'rescue'}|direct-insert`)) {
+          reduced = true;
+          break;
+        }
+      }
+      if (reduced) break;
+    }
+    if (!reduced) break;
+  }
+
+  // 4) Wymiana 1-za-1 (ejection chain): wypchnij mniejszy element z płyty A na płytę B i wstaw brakujący na A
+  if (!isExpired() && (working.skipped || 0) > 0 && working.sheets.length >= 2) {
+    const skipped = getSkippedFromResult(working).slice(0, 4);
+    for (const sItem of skipped) {
+      if (isExpired() || (working.skipped || 0) === 0) break;
+      const sArea = (sItem.w || 0) * (sItem.h || 0);
+      let rescuedThisItem = false;
+
+      const hostCandidates = working.sheets
+        .map((sh, idx) => ({ sh, idx, free: getUsableSheetArea(sh) - getUsedArea(sh) }))
+        .sort((a, b) => b.free - a.free)
+        .slice(0, Math.min(5, working.sheets.length));
+
+      for (const host of hostCandidates) {
+        if (isExpired() || rescuedThisItem) break;
+        const hostItems = getPlacedSheetItems(host.sh.rects, idToItem);
+        if (hostItems.length !== (host.sh.rects || []).length || hostItems.length === 0 || hostItems.length > 44) continue;
+
+        const kickCandidates = hostItems
+          .filter(it => (it.w * it.h) < sArea && host.free + (it.w * it.h) + 1 >= sArea)
+          .sort((a, b) => (b.w * b.h) - (a.w * a.h))
+          .slice(0, 6);
+
+        const targetCandidates = working.sheets
+          .map((sh, idx) => ({ sh, idx, free: getUsableSheetArea(sh) - getUsedArea(sh) }))
+          .filter(e => e.idx !== host.idx)
+          .sort((a, b) => b.free - a.free)
+          .slice(0, 4);
+
+        for (const kick of kickCandidates) {
+          if (isExpired() || rescuedThisItem) break;
+          const kickArea = (kick.w || 0) * (kick.h || 0);
+          const viableTargets = targetCandidates.filter(t => t.free + 1 >= kickArea);
+          if (viableTargets.length === 0) continue;
+
+          const newHostItems = [sItem].concat(hostItems.filter(it => it.id !== kick.id));
+          const packedHost = repackItemsOnPlacedSheet(newHostItems, host.sh, kerf, options);
+          if (!packedHost) continue;
+
+          for (const target of viableTargets) {
+            if (isExpired()) break;
+            const targetItems = getPlacedSheetItems(target.sh.rects, idToItem);
+            if (targetItems.length !== (target.sh.rects || []).length || targetItems.length > 56) continue;
+            const packedTarget = repackItemsOnPlacedSheet([kick].concat(targetItems), target.sh, kerf, options);
+            if (!packedTarget) continue;
+
+            const nextSheets = working.sheets.slice();
+            nextSheets[host.idx] = packedHost;
+            nextSheets[target.idx] = packedTarget;
+            if (adoptIfBetter(nextSheets, `${working.searchKey || 'rescue'}|eject-swap`)) {
+              rescuedThisItem = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 5) Przepakowanie pary płyt razem z brakującą formatką
+  if (!isExpired() && (working.skipped || 0) > 0 && working.sheets.length >= 2) {
+    const skipped = getSkippedFromResult(working).slice(0, 2);
+    for (const sItem of skipped) {
+      if (isExpired() || (working.skipped || 0) === 0) break;
+      const stats = working.sheets
+        .map((sh, idx) => ({ sh, idx, free: getUsableSheetArea(sh) - getUsedArea(sh) }))
+        .sort((a, b) => b.free - a.free);
+
+      const pairCandidates = [];
+      for (let i = 0; i < Math.min(4, stats.length); i++) {
+        for (let j = i + 1; j < Math.min(4, stats.length); j++) {
+          pairCandidates.push([stats[i], stats[j]]);
+        }
+      }
+      pairCandidates.sort((p1, p2) => (p2[0].free + p2[1].free) - (p1[0].free + p1[1].free));
+
+      for (const [a, b] of pairCandidates.slice(0, 3)) {
+        if (isExpired() || (working.skipped || 0) === 0) break;
+        const itemsA = getPlacedSheetItems(a.sh.rects, idToItem);
+        const itemsB = getPlacedSheetItems(b.sh.rects, idToItem);
+        if (itemsA.length !== (a.sh.rects || []).length || itemsB.length !== (b.sh.rects || []).length) continue;
+        const totalAreaNeeded = itemsA.concat(itemsB, [sItem]).reduce((s, it) => s + (it.w * it.h), 0);
+        if (totalAreaNeeded > getUsableSheetArea(a.sh) + getUsableSheetArea(b.sh) + 1) continue;
+        const pairItems = [sItem].concat(itemsA, itemsB);
+        if (pairItems.length > 48) continue;
+
+        const tplA = buildLocalSheetTypeFromPlacedSheet(a.sh, a.idx);
+        const tplB = buildLocalSheetTypeFromPlacedSheet(b.sh, b.idx);
+        const pairItemOrders = [
+          pairItems,
+          pairItems.slice().sort((x, y) => (y.w * y.h) - (x.w * x.h) || Math.max(y.w, y.h) - Math.max(x.w, x.h))
+        ];
+        const pairSheetOrders = [[tplA, tplB], [tplB, tplA]];
+        let improvedPair = false;
+
+        for (const pItems of pairItemOrders) {
+          if (isExpired() || improvedPair) break;
+          for (const pSheets of pairSheetOrders) {
+            if (isExpired()) break;
+            const localGreedy = runGreedyMultiSheetPass(pItems, pSheets, kerf);
+            if (localGreedy && (localGreedy.skipped || 0) === 0 && Array.isArray(localGreedy.sheets) && localGreedy.sheets.length > 0) {
+              const nextSheets = working.sheets.filter((_, idx) => idx !== a.idx && idx !== b.idx);
+              nextSheets.splice(Math.min(a.idx, b.idx), 0, ...localGreedy.sheets);
+              if (adoptIfBetter(nextSheets, `${working.searchKey || 'rescue'}|pair-rescue`)) {
+                improvedPair = true;
+                break;
+              }
+            }
+            if (!panelSawStrict2Stage) {
+              const localMixed = cutlistGuillotineMultiSheetMixedPack(pItems, pSheets, kerf, {
+                firstCutDirection: getFirstCutDirection(),
+                target: packTarget
+              });
+              if (localMixed && (localMixed.skipped || 0) === 0 && Array.isArray(localMixed.sheets) && localMixed.sheets.length > 0) {
+                const nextSheets = working.sheets.filter((_, idx) => idx !== a.idx && idx !== b.idx);
+                nextSheets.splice(Math.min(a.idx, b.idx), 0, ...localMixed.sheets);
+                if (adoptIfBetter(nextSheets, `${working.searchKey || 'rescue'}|pair-cutlist-rescue`)) {
+                  improvedPair = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (improvedPair) break;
+      }
+    }
+  }
+
+  return working;
+}
+
 // NOWE: Główna funkcja optymalizacji dla wielu płyt o różnych wymiarach
 function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {}) {
   const optimizeStartedAt = getSolverNowMs();
@@ -14915,9 +15301,11 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
   const strictLocalItemLimit = useDeepImprovementLimits ? Math.max(profile.localSearchMaxItems, wasteSearchProfile.localSearchMaxItems) : profile.localSearchMaxItems;
   const strictClusterProblemLimit = useDeepImprovementLimits ? Math.max(profile.clusterRepackMaxProblemSize, wasteSearchProfile.clusterRepackMaxProblemSize) : profile.clusterRepackMaxProblemSize;
   const strictClusterItemLimit = useDeepImprovementLimits ? Math.max(profile.clusterRepackMaxItems, wasteSearchProfile.clusterRepackMaxItems) : profile.clusterRepackMaxItems;
-  const allowStrictCompaction = !adaptiveLargeProblem && sortedItems.length <= 90 && sortedSheets.length <= 10;
-  const enableStrictLocalSearch = panelSawStrict2Stage && !adaptiveLargeProblem && !adaptiveHugeProblem && (profile.enableLocalSearch || wasteTarget || remnantsTarget || productionTarget) && problemSize <= strictLocalProblemLimit && sortedItems.length <= strictLocalItemLimit;
-  const enableStrictClusterRepack = panelSawStrict2Stage && !adaptiveLargeProblem && !adaptiveHugeProblem && (profile.enableClusterRepack || wasteTarget || remnantsTarget || productionTarget) && problemSize <= strictClusterProblemLimit && sortedItems.length <= strictClusterItemLimit;
+  const allowStrictCompaction = !adaptiveLargeProblem && sortedItems.length <= 120 && sortedSheets.length <= 14;
+  // Włącz poprawki międzyarkuszowe (relokacje, pair-repack, cluster-repack) dla WSZYSTKICH trybów (cutlist-multi i strict-2stage),
+  // nie tylko dla strict-2stage.
+  const enableStrictLocalSearch = !adaptiveHugeProblem && (profile.enableLocalSearch || wasteTarget || remnantsTarget || productionTarget || sheetsTarget) && problemSize <= Math.max(strictLocalProblemLimit, 360) && sortedItems.length <= Math.max(strictLocalItemLimit, 90);
+  const enableStrictClusterRepack = !adaptiveHugeProblem && (profile.enableClusterRepack || wasteTarget || remnantsTarget || productionTarget || sheetsTarget) && problemSize <= Math.max(strictClusterProblemLimit, 420) && sortedItems.length <= Math.max(strictClusterItemLimit, 110);
   const itemVariants = buildItemOrderVariants(sortedItems).slice(0, maxItemVariants);
   const sheetVariants = buildSheetOrderVariants(sortedSheets).slice(0, maxSheetVariants);
   let bestResult = null;
@@ -14949,55 +15337,87 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
   }
 
   // Hybrydowy kandydat globalny: pełny wieloarkuszowy cutlistGuillotinePack (90 kombinacji sort×fit×split)
-  // dla jednolitych wymiarów płyt, który konkuruje bezpośrednio z per-arkuszowym solverem hybrydowym.
-  try {
-    const firstSheetDef = sortedSheets[0];
-    const allUniformSheets = firstSheetDef && sortedSheets.every(s =>
-      Math.abs((Number(s.w) || 0) - (Number(firstSheetDef.w) || 0)) <= 0.01 &&
-      Math.abs((Number(s.h) || 0) - (Number(firstSheetDef.h) || 0)) <= 0.01
-    );
-    if (allUniformSheets && firstSheetDef.w > 0 && firstSheetDef.h > 0) {
-      const globalCutlistRaw = cutlistGuillotinePack(sortedItems, firstSheetDef.w, firstSheetDef.h, kerf, {
-        maxSheets: sortedSheets.length,
-        firstCutDirection: getFirstCutDirection(),
-        target
-      });
-      const globalSheets = (globalCutlistRaw && Array.isArray(globalCutlistRaw.sheets))
-        ? globalCutlistRaw.sheets.filter(sh => sh && Array.isArray(sh.rects) && sh.rects.length > 0)
-        : [];
-      if (globalSheets.length > 0) {
-        globalSheets.forEach((sh, idx) => {
-          sh.strategy = 'cutlist-freerect';
-          sh.solverFamily = 'cutlist';
-          const src = sortedSheets[idx] || firstSheetDef;
-          if (src) {
-            if (src.id != null) sh.sourceSheetId = src.id;
-            if (src.name) sh.sourceSheetName = src.name;
-            if (src.type) sh.sourceSheetType = src.type;
-          }
-          calculateWastes(sh, kerf);
-          rebuildCutPlanFromLayout(sh);
+  // dla jednolitych ORAZ mieszanych wymiarów płyt (wyłącznie poza ścisłym trybem strict-2stage).
+  if (!panelSawStrict2Stage) {
+    try {
+      const firstSheetDef = sortedSheets[0];
+      const allUniformSheets = firstSheetDef && sortedSheets.every(s =>
+        Math.abs((Number(s.w) || 0) - (Number(firstSheetDef.w) || 0)) <= 0.01 &&
+        Math.abs((Number(s.h) || 0) - (Number(firstSheetDef.h) || 0)) <= 0.01
+      );
+      if (allUniformSheets && firstSheetDef.w > 0 && firstSheetDef.h > 0) {
+        const globalCutlistRaw = cutlistGuillotinePack(sortedItems, firstSheetDef.w, firstSheetDef.h, kerf, {
+          maxSheets: sortedSheets.length,
+          firstCutDirection: getFirstCutDirection(),
+          target
         });
-        const allGlobalSheetsFeasible = globalSheets.every(
-          sh => validateSheetPhysicalFeasibility(sh, kerf, { requireGuillotinePlan: true }).length === 0
-        );
-        if (allGlobalSheetsFeasible) {
-          const globalNormalized = summarizeOptimizationResult({
-            sheets: globalSheets,
-            skipped: Math.max(0, Number(globalCutlistRaw.skipped) || 0),
-            searchKey: `global-cutlist-freerect|${globalCutlistRaw.cutlistPass || 'multi'}`,
+        const globalSheets = (globalCutlistRaw && Array.isArray(globalCutlistRaw.sheets))
+          ? globalCutlistRaw.sheets.filter(sh => sh && Array.isArray(sh.rects) && sh.rects.length > 0)
+          : [];
+        if (globalSheets.length > 0) {
+          globalSheets.forEach((sh, idx) => {
+            sh.strategy = 'cutlist-freerect';
+            sh.solverFamily = 'cutlist';
+            const src = sortedSheets[idx] || firstSheetDef;
+            if (src) {
+              if (src.id != null) sh.sourceSheetId = src.id;
+              if (src.name) sh.sourceSheetName = src.name;
+              if (src.type) sh.sourceSheetType = src.type;
+              sh.sourceSheetDims = `${src.w}×${src.h}`;
+            }
+            calculateWastes(sh, kerf);
+            rebuildCutPlanFromLayout(sh);
+          });
+          const allGlobalSheetsFeasible = globalSheets.every(
+            sh => validateSheetPhysicalFeasibility(sh, kerf, { requireGuillotinePlan: true }).length === 0
+          );
+          if (allGlobalSheetsFeasible) {
+            const globalNormalized = summarizeOptimizationResult({
+              sheets: globalSheets,
+              skipped: Math.max(0, Number(globalCutlistRaw.skipped) || 0),
+              searchKey: `global-cutlist-freerect|${globalCutlistRaw.cutlistPass || 'multi'}`,
+              requestedOptimizationMode: profile.requestedMode,
+              resolvedOptimizationMode: profile.resolvedMode,
+              optimizationProfileName: profile.name
+            }, sheetTypes.length);
+            globalNormalized.searchKey = globalNormalized.searchKey || 'global-cutlist-freerect';
+            evaluatedCandidates.push(globalNormalized);
+            bestResult = compareStrict2StageResults(bestResult, globalNormalized);
+          }
+        }
+      } else if (sortedSheets.length >= 1) {
+        // Mieszane wymiary płyt (np. całe + połówki/ćwiartki): uruchom gilotynę CutList na kilku kolejnościach arkuszy
+        const mixedOrders = sheetVariants.slice(0, Math.min(3, sheetVariants.length));
+        for (const sheetVariant of mixedOrders) {
+          if (bestResult && isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
+            optimizationTimeBudgetReached = true;
+            break;
+          }
+          const mixedRaw = cutlistGuillotineMultiSheetMixedPack(sortedItems, sheetVariant.sheets, kerf, {
+            firstCutDirection: getFirstCutDirection(),
+            target
+          });
+          if (!mixedRaw || !Array.isArray(mixedRaw.sheets) || mixedRaw.sheets.length === 0) continue;
+          const allMixedFeasible = mixedRaw.sheets.every(
+            sh => validateSheetPhysicalFeasibility(sh, kerf, { requireGuillotinePlan: true }).length === 0
+          );
+          if (!allMixedFeasible) continue;
+          const mixedNormalized = summarizeOptimizationResult({
+            sheets: mixedRaw.sheets,
+            skipped: Math.max(0, Number(mixedRaw.skipped) || 0),
+            searchKey: `global-cutlist-mixed|${sheetVariant.name}|${mixedRaw.cutlistPass || 'multi'}`,
             requestedOptimizationMode: profile.requestedMode,
             resolvedOptimizationMode: profile.resolvedMode,
             optimizationProfileName: profile.name
           }, sheetTypes.length);
-          globalNormalized.searchKey = globalNormalized.searchKey || 'global-cutlist-freerect';
-          evaluatedCandidates.push(globalNormalized);
-          bestResult = compareStrict2StageResults(bestResult, globalNormalized);
+          mixedNormalized.searchKey = mixedNormalized.searchKey || `global-cutlist-mixed|${sheetVariant.name}`;
+          evaluatedCandidates.push(mixedNormalized);
+          bestResult = compareStrict2StageResults(bestResult, mixedNormalized);
         }
       }
+    } catch (e) {
+      console.warn('[hybrid-global-cutlist] błąd:', e && e.message ? e.message : e);
     }
-  } catch (e) {
-    console.warn('[hybrid-global-cutlist] błąd:', e && e.message ? e.message : e);
   }
 
   for (const itemVariant of itemVariants) {
@@ -15035,6 +15455,26 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
     if (optimizationTimeBudgetReached || provenOptimalEarlyStop) break;
   }
 
+  // Jeśli nadal zostały pominięte formatki — uruchom komercyjny przebieg ratunkowy:
+  // (skipped-first, wstawienie w wolne płyty, bezpośrednie przepakowanie, wymiana 1-za-1 i pair-repack).
+  if (bestResult && (bestResult.skipped || 0) > 0 && !isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
+    try {
+      const rescued = tryRescueSkippedItemsAcrossSheets(bestResult, sortedItems, sortedSheets, kerf, {
+        timeBudgetDeadlineMs: optimizationDeadlineMs,
+        target
+      });
+      if (rescued && (rescued.skipped || 0) <= (bestResult.skipped || 0)) {
+        rescued.requestedOptimizationMode = profile.requestedMode;
+        rescued.resolvedOptimizationMode = profile.resolvedMode;
+        rescued.optimizationProfileName = profile.name;
+        evaluatedCandidates.push(rescued);
+        bestResult = compareStrict2StageResults(bestResult, rescued);
+      }
+    } catch (e) {
+      console.warn('[skipped-rescue] błąd:', e && e.message ? e.message : e);
+    }
+  }
+
   if (!optimizationTimeBudgetReached && evaluatedCandidates.length > 0 && (allowStrictCompaction || enableStrictLocalSearch || enableStrictClusterRepack)) {
     const rankedCandidates = evaluatedCandidates.slice().sort((a, b) => {
       const preferred = compareStrict2StageResults(a, b);
@@ -15069,6 +15509,20 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
           timeBudgetDeadlineMs: optimizationDeadlineMs
         });
         improved.searchKey = improved.searchKey || baseSearchKey;
+      }
+
+      if (improved && (improved.skipped || 0) > 0 && !isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
+        try {
+          const rescuedAfter = tryRescueSkippedItemsAcrossSheets(improved, sortedItems, sortedSheets, kerf, {
+            timeBudgetDeadlineMs: optimizationDeadlineMs,
+            target
+          });
+          if (rescuedAfter) {
+            improved = compareStrict2StageResults(improved, rescuedAfter);
+          }
+        } catch (e) {
+          console.warn('[skipped-rescue-post] błąd:', e && e.message ? e.message : e);
+        }
       }
 
       bestResult = compareStrict2StageResults(bestResult, improved);
@@ -16218,7 +16672,66 @@ function getSkippedCutlistItems() {
   return (items || []).filter(item => item && item.id && !placedIds.has(String(item.id)));
 }
 
-function buildSkippedCutlistShortageInfo(item, w, h) {
+function computeSkippedPoolDiagnostics(skippedItemsList, trim) {
+  const sourceSheets = Array.isArray(availableSheets) ? availableSheets : [];
+  const usedSheets = Array.isArray(sheets) ? sheets : [];
+  const kerf = parseDim(el('kerf') && el('kerf').value, 0);
+  const usedCount = usedSheets.length;
+  const poolCount = sourceSheets.length;
+  const unusedCount = Math.max(0, poolCount - usedCount);
+  const activeMode = (typeof getCutAlgorithmMode === 'function') ? getCutAlgorithmMode() : 'cutlist-multi';
+  const activeModeLabel = activeMode === 'strict-2stage' ? 'strict-2stage' : 'tryb wieloalgorytmiczny (cutlist-multi)';
+
+  let totalFreeArea = 0;
+  let largestWaste = null;
+  for (const sh of usedSheets) {
+    const usableW = Math.max(0, parseDim(sh && sh.sheetW, 0) - trim * 2);
+    const usableH = Math.max(0, parseDim(sh && sh.sheetH, 0) - trim * 2);
+    const usedArea = (Array.isArray(sh && sh.rects) ? sh.rects : []).reduce((s, r) => s + (parseDim(r && r.w, 0) * parseDim(r && r.h, 0)), 0);
+    totalFreeArea += Math.max(0, usableW * usableH - usedArea);
+    for (const w of (Array.isArray(sh && sh.wastes) ? sh.wastes : [])) {
+      if (!w || w.type === 'trim') continue;
+      const ww = roundDim(Math.max(0, parseDim(w.w, 0)));
+      const wh = roundDim(Math.max(0, parseDim(w.h, 0)));
+      const area = ww * wh;
+      if (area > 0 && (!largestWaste || area > largestWaste.area)) {
+        largestWaste = { szerokosc: ww, wysokosc: wh, area };
+      }
+    }
+  }
+
+  const totalSkippedArea = (Array.isArray(skippedItemsList) ? skippedItemsList : []).reduce((s, it) => {
+    const iw = parseDim(it && it.w, 0);
+    const ih = parseDim(it && it.h, 0);
+    return s + (iw * ih);
+  }, 0);
+
+  let lowerBoundSheets = 0;
+  if (typeof computeCuttingLowerBounds === 'function' && Array.isArray(items) && items.length > 0 && sourceSheets.length > 0) {
+    const lb = computeCuttingLowerBounds(items, sourceSheets, kerf, trim);
+    lowerBoundSheets = Number(lb && lb.lowerBoundSheets) || 0;
+  }
+
+  const allSheetsUsed = poolCount > 0 && unusedCount === 0;
+  const poolAreaShortage = allSheetsUsed && (totalFreeArea + 1 < totalSkippedArea || (lowerBoundSheets > poolCount));
+
+  return {
+    aktywny_tryb: activeMode,
+    aktywny_tryb_etykieta: activeModeLabel,
+    pula_plyt_liczba: poolCount,
+    uzyte_plyty_liczba: usedCount,
+    wolne_plyty_liczba: unusedCount,
+    wszystkie_plyty_uzyte: allSheetsUsed,
+    brak_powierzchni: poolAreaShortage,
+    brak_miejsca_mm2: Math.max(0, Math.round(totalSkippedArea - totalFreeArea)),
+    wolna_powierzchnia_mm2: Math.round(totalFreeArea),
+    pominiete_powierzchnia_mm2: Math.round(totalSkippedArea),
+    najwieksza_wolna_resztka_mm: largestWaste ? { szerokosc: largestWaste.szerokosc, wysokosc: largestWaste.wysokosc } : null,
+    dolne_oszacowanie_plyt: lowerBoundSheets
+  };
+}
+
+function buildSkippedCutlistShortageInfo(item, w, h, poolDiag = null) {
   const trim = parseDim(el('sheetTrim') && el('sheetTrim').value, sheetTrimMm);
   const sourceSheets = Array.isArray(availableSheets) ? availableSheets : [];
   if (sourceSheets.length === 0 || w <= 0 || h <= 0) return null;
@@ -16267,7 +16780,8 @@ function buildSkippedCutlistShortageInfo(item, w, h) {
         dostepny_obszar_mm: { szerokosc: usableW, wysokosc: usableH },
         porownano_do_plyty: sheet && sheet.name ? String(sheet.name) : `${usableW}×${usableH} mm`,
         orientacja_po_dopasowaniu_mm: { szerokosc: orient.w, wysokosc: orient.h },
-        obrocona: !!orient.rotated
+        obrocona: !!orient.rotated,
+        diagnostyka_puli: poolDiag || null
       };
       if (!best || candidate.brak_najwiekszy_mm < best.brak_najwiekszy_mm || (candidate.brak_najwiekszy_mm === best.brak_najwiekszy_mm && candidate.brak_suma_mm < best.brak_suma_mm)) {
         best = candidate;
@@ -16283,8 +16797,19 @@ function formatSkippedShortageInfo(shortage) {
   const parts = [];
   if (shortage.brak_szerokosc_mm > DIM_EPS) parts.push(`szerokość ${shortage.brak_szerokosc_mm} mm (${(shortage.brak_szerokosc_mm / 10).toFixed(1)} cm)`);
   if (shortage.brak_wysokosc_mm > DIM_EPS) parts.push(`wysokość ${shortage.brak_wysokosc_mm} mm (${(shortage.brak_wysokosc_mm / 10).toFixed(1)} cm)`);
-  if (parts.length === 0) return 'gabarytowo mieści się na dostępnej płycie; ograniczeniem był układ strict-2stage / kolejność pakowania, nie wymiar płyty';
-  return `brakło: ${parts.join(', ')}`;
+  if (parts.length > 0) return `brakło: ${parts.join(', ')}`;
+
+  const diag = shortage.diagnostyka_puli;
+  if (diag && diag.brak_powierzchni) {
+    return `zabrakło łącznego miejsca w puli płyt (${diag.pula_plyt_liczba} szt.) — dodaj kolejną płytę`;
+  }
+  const modeLabel = (diag && diag.aktywny_tryb_etykieta)
+    ? diag.aktywny_tryb_etykieta
+    : ((typeof getCutAlgorithmMode === 'function' && getCutAlgorithmMode() === 'strict-2stage') ? 'strict-2stage' : 'tryb wieloalgorytmiczny');
+  if (diag && diag.wszystkie_plyty_uzyte) {
+    return `gabarytowo mieści się na pustej płycie, ale nie ma ciągłego miejsca na zapełnionych arkuszach (${modeLabel})`;
+  }
+  return `gabarytowo mieści się na dostępnej płycie; ograniczeniem był układ (${modeLabel}) / kolejność pakowania, nie wymiar płyty`;
 }
 
 function getSkippedCutlistReason(item, w, h, shortage = null) {
@@ -16294,7 +16819,21 @@ function getSkippedCutlistReason(item, w, h, shortage = null) {
 
   if (shortage && typeof shortage === 'object') {
     if (shortage.brak_najwiekszy_mm <= DIM_EPS) {
-      return 'Formatka mieści się gabarytowo na dostępnej płycie, ale nie została ułożona przez aktualny układ strict-2stage przy obecnym kerfie, marginesie, usłojeniu i kolejności pakowania.';
+      const diag = shortage.diagnostyka_puli;
+      const modeLabel = (diag && diag.aktywny_tryb_etykieta)
+        ? diag.aktywny_tryb_etykieta
+        : ((typeof getCutAlgorithmMode === 'function' && getCutAlgorithmMode() === 'strict-2stage') ? 'strict-2stage' : 'tryb wieloalgorytmiczny');
+      if (diag && diag.brak_powierzchni) {
+        const missingAreaCm2 = Math.max(1, Math.round((diag.brak_miejsca_mm2 || 0) / 100));
+        return `Wszystkie dostępne płyty (${diag.pula_plyt_liczba} szt.) są zajęte i łączna wolna powierzchnia jest za mała (brakuje co najmniej ok. ${missingAreaCm2} cm² netto plus rzaz). Dodaj kolejną płytę do puli.`;
+      }
+      if (diag && diag.wszystkie_plyty_uzyte) {
+        const largestText = diag.najwieksza_wolna_resztka_mm
+          ? ` Największa ciągła resztka na obecnych arkuszach to ${diag.najwieksza_wolna_resztka_mm.szerokosc}×${diag.najwieksza_wolna_resztka_mm.wysokosc} mm.`
+          : '';
+        return `Na pustej płycie formatka by się zmieściła, ale po ułożeniu pozostałych elementów na wszystkich ${diag.pula_plyt_liczba} płytach zabrakło ciągłego prostokąta przy obecnym kerfie, marginesie i usłojeniu (${modeLabel}).${largestText} Dodaj kolejną płytę lub sprawdź, czy nie wystarczy mniejszy format.`;
+      }
+      return `Formatka mieści się gabarytowo na dostępnej płycie, ale nie została ułożona przez aktualny układ (${modeLabel}) przy obecnym kerfie, marginesie, usłojeniu i kolejności pakowania.`;
     }
     return `Formatka jest większa niż najlepszy dostępny obszar po marginesie ${trim} mm dla dozwolonej orientacji.`;
   }
@@ -16319,6 +16858,8 @@ function getSkippedCutlistReason(item, w, h, shortage = null) {
 function getSkippedCutlistDetails() {
   const skippedItems = getSkippedCutlistItems();
   if (skippedItems.length === 0) return [];
+  const trim = parseDim(el('sheetTrim') && el('sheetTrim').value, sheetTrimMm);
+  const poolDiag = computeSkippedPoolDiagnostics(skippedItems, trim);
 
   const grouped = {};
   for (const item of skippedItems) {
@@ -16329,7 +16870,7 @@ function getSkippedCutlistDetails() {
 
     const edges = cloneEdges(item.edges);
     const grain = normalizeItemGrainDirection(item.grain);
-    const shortage = buildSkippedCutlistShortageInfo(item, w, h);
+    const shortage = buildSkippedCutlistShortageInfo(item, w, h, poolDiag);
     const reason = getSkippedCutlistReason(item, w, h, shortage);
     const key = `${w}x${h}`;
     const nameKey = item.name || '';
@@ -16380,18 +16921,23 @@ function formatSkippedCutlistDetailModalHtml(detail, index) {
   const shortageText = detail.brakujacy_wymiar_tekst ? escapeHtml(detail.brakujacy_wymiar_tekst) : 'Brak danych o brakującym wymiarze.';
   const reason = detail.powod ? escapeHtml(detail.powod) : 'Nieznany powód pominięcia.';
   const shortage = detail.brakujacy_wymiar && typeof detail.brakujacy_wymiar === 'object' ? detail.brakujacy_wymiar : null;
+  const diag = shortage && shortage.diagnostyka_puli ? shortage.diagnostyka_puli : null;
   const comparedSheet = shortage && shortage.porownano_do_plyty ? escapeHtml(shortage.porownano_do_plyty) : '';
   const comparedArea = shortage && shortage.dostepny_obszar_mm
     ? `${shortage.dostepny_obszar_mm.szerokosc}×${shortage.dostepny_obszar_mm.wysokosc} mm`
     : '';
   const comparedLine = comparedSheet || comparedArea
-    ? `<div style="font-size:12px;color:#92400e;margin-top:4px">Porównano do: ${comparedSheet}${comparedSheet && comparedArea ? ' — ' : ''}${escapeHtml(comparedArea)}</div>`
+    ? `<div style="font-size:12px;color:#92400e;margin-top:4px">Porównano do pustej płyty: ${comparedSheet}${comparedSheet && comparedArea ? ' — ' : ''}${escapeHtml(comparedArea)}</div>`
+    : '';
+  const largestRemnantLine = diag && diag.najwieksza_wolna_resztka_mm
+    ? `<div style="font-size:12px;color:#92400e;margin-top:2px">Największa ciągła resztka na ułożonych płytach: ${diag.najwieksza_wolna_resztka_mm.szerokosc}×${diag.najwieksza_wolna_resztka_mm.wysokosc} mm</div>`
     : '';
   return `
     <div style="border:1px solid #f59e0b;background:#fff7ed;border-radius:8px;padding:10px;margin-bottom:8px">
       <div style="font-weight:700;color:#78350f;margin-bottom:5px">${index + 1}. ${detail.ilosc}× ${detail.szerokosc_mm}×${detail.wysokosc_mm} mm${name}</div>
       <div style="font-weight:700;color:#b45309;background:#ffedd5;border-radius:6px;padding:6px 8px;margin-bottom:6px">${shortageText}</div>
       ${comparedLine}
+      ${largestRemnantLine}
       <div style="font-size:12px;color:#78350f;margin-top:6px">Powód: ${reason}</div>
     </div>
   `;

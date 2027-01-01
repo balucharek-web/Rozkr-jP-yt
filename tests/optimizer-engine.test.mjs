@@ -903,3 +903,132 @@ test('cache i przeklasyfikowanie po flipY: calculate() czyści cutPlanCache, klu
   assert.equal(sheet.wastes[0].type, 'usable', 'Duży pas przeniesiony z dołu na górę powinien mieć typ usable');
 });
 
+test('wszystkie tryby: preferStrictResultWithWorkshopGuard przedkłada mniejsze skipped, a production działa jako carpenter-first w cutlist-multi', () => {
+  const ctx = loadEngineSandbox({
+    panelSawStrict2Stage: false,
+    getOptimizationTarget: () => 'production',
+    normalizeOptimizationTarget: (v) => String(v || 'waste').toLowerCase(),
+    compareCarpenterPreference: () => -1,
+    compareStrict2StageResults: (a) => a,
+    isWorkshopQualityNotWorse: () => false,
+  });
+  vm.runInContext(extractFunction(ENGINE_SOURCE, 'isCarpenterFirstOptimizationTarget'), ctx);
+  vm.runInContext(extractFunction(ENGINE_SOURCE, 'preferStrictResultWithWorkshopGuard'), ctx);
+
+  assert.equal(ctx.isCarpenterFirstOptimizationTarget('production'), true);
+  assert.equal(ctx.isCarpenterFirstOptimizationTarget('waste'), false);
+
+  const worseSkipped = { skipped: 1, sheets: [{ rects: [] }] };
+  const betterSkipped = { skipped: 0, sheets: [{ rects: [] }] };
+  assert.equal(ctx.preferStrictResultWithWorkshopGuard(worseSkipped, betterSkipped), betterSkipped);
+  assert.equal(ctx.preferStrictResultWithWorkshopGuard(betterSkipped, worseSkipped), betterSkipped);
+});
+
+test('wszystkie tryby: cutlist-multi ma odblokowane poprawki międzyarkuszowe, mixed-sheet gilotynę i przebieg ratunkowy', () => {
+  assert.match(ENGINE_SOURCE, /function cutlistGuillotineMultiSheetMixedPack\(/);
+  assert.match(ENGINE_SOURCE, /function tryRescueSkippedItemsAcrossSheets\(/);
+  assert.match(ENGINE_SOURCE, /cutlistGuillotineMultiSheetMixedPack\(sortedItems,\s*sheetVariant\.sheets,\s*kerf/);
+  assert.match(ENGINE_SOURCE, /const rescued = tryRescueSkippedItemsAcrossSheets\(bestResult,\s*sortedItems,\s*sortedSheets,\s*kerf/);
+  // enableStrictLocalSearch nie może być już blokowane przez panelSawStrict2Stage &&
+  assert.doesNotMatch(ENGINE_SOURCE, /const enableStrictLocalSearch = panelSawStrict2Stage &&/);
+  assert.doesNotMatch(ENGINE_SOURCE, /const enableStrictClusterRepack = panelSawStrict2Stage &&/);
+
+  // Test behawioralny mixed-sheet guillotine: mieszana pula (1000x800 + 600x400) mieści wszystkie formatki
+  const ctx = loadEngineSandbox({
+    getFirstCutDirection: () => 'auto',
+    getOptimizationTarget: () => 'waste',
+    normalizeFirstCutDirection: (v) => v || 'auto',
+    normalizeOptimizationTarget: (v) => v || 'waste',
+    validateSheetPhysicalFeasibility: () => [],
+    calculateWastes: () => {},
+    rebuildCutPlanFromLayout: () => {},
+    summarizeOptimizationResult: (r) => ({
+      ...r,
+      usedSheetsCount: (r.sheets || []).length,
+    }),
+    compareStrict2StageResults: (a, b) => {
+      if (!a) return b;
+      if (!b) return a;
+      if ((b.skipped || 0) !== (a.skipped || 0)) return (b.skipped || 0) < (a.skipped || 0) ? b : a;
+      return (b.sheets || []).length < (a.sheets || []).length ? b : a;
+    },
+    cutlistGuillotinePack: (remaining, sw, sh) => {
+      const areaCap = sw * sh;
+      const placed = [];
+      let used = 0;
+      for (const it of remaining) {
+        if (it.w <= sw && it.h <= sh && used + it.w * it.h <= areaCap) {
+          placed.push({ id: it.id, x: 0, y: 0, w: it.w, h: it.h });
+          used += it.w * it.h;
+          break;
+        }
+      }
+      return { sheets: placed.length ? [{ sheetW: sw, sheetH: sh, rects: placed }] : [], cutlistPass: 'mock-pass' };
+    },
+  });
+  vm.runInContext(extractFunction(ENGINE_SOURCE, 'cutlistGuillotineMultiSheetMixedPack'), ctx);
+
+  const mixedRes = ctx.cutlistGuillotineMultiSheetMixedPack(
+    [
+      { id: 'big', w: 900, h: 700 },
+      { id: 'small', w: 500, h: 350 },
+    ],
+    [
+      { id: 's1', name: 'Duża', w: 1000, h: 800, type: 'full' },
+      { id: 's2', name: 'Ćwiartka', w: 600, h: 400, type: 'quarter' },
+    ],
+    3,
+    { target: 'waste' },
+  );
+  assert.equal(mixedRes.skipped, 0);
+  assert.equal(mixedRes.sheets.length, 2);
+  assert.equal(mixedRes.sheets[0].sourceSheetDims, '1000×800');
+  assert.equal(mixedRes.sheets[1].sourceSheetDims, '600×400');
+});
+
+test('diagnostyka pominiętych formatek: nie wpisuje strict-2stage na sztywno i rozróżnia brak miejsca w puli od rozdrobnionej resztki', () => {
+  const ctx = loadEngineSandbox({
+    DIM_EPS: 0.01,
+    sheetTrimMm: 0,
+    availableSheets: [{ name: 'Płyta ćwiartka', w: 1400, h: 1035 }],
+    sheets: [{
+      sheetW: 1400,
+      sheetH: 1035,
+      rects: [{ id: 'r1', x: 0, y: 0, w: 1300, h: 900 }],
+      wastes: [{ x: 1303, y: 0, w: 97, h: 1035, type: 'usable' }],
+    }],
+    items: [
+      { id: 'r1', w: 1300, h: 900, qty: 1 },
+      { id: 'miss1', w: 670, h: 610, qty: 1 },
+    ],
+    el: (id) => (id === 'kerf' ? { value: '3' } : { value: '0' }),
+    parseDim: (v, fallback = 0) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : fallback;
+    },
+    roundDim: (v) => Math.round(Number(v) || 0),
+    getCutAlgorithmMode: () => 'cutlist-multi',
+    computeCuttingLowerBounds: () => ({ lowerBoundSheets: 2 }),
+  });
+  vm.runInContext(extractFunction(ENGINE_SOURCE, 'computeSkippedPoolDiagnostics'), ctx);
+  vm.runInContext(extractFunction(ENGINE_SOURCE, 'formatSkippedShortageInfo'), ctx);
+  vm.runInContext(extractFunction(ENGINE_SOURCE, 'getSkippedCutlistReason'), ctx);
+
+  // Scenariusz 1: brak powierzchni w puli płyt
+  const diagShort = ctx.computeSkippedPoolDiagnostics([{ id: 'miss1', w: 670, h: 610 }], 0);
+  assert.equal(diagShort.brak_powierzchni, true);
+  assert.deepEqual(
+    { w: diagShort.najwieksza_wolna_resztka_mm.szerokosc, h: diagShort.najwieksza_wolna_resztka_mm.wysokosc },
+    { w: 97, h: 1035 },
+  );
+  const shortMsg = ctx.formatSkippedShortageInfo({ brak_szerokosc_mm: 0, brak_wysokosc_mm: 0, brak_najwiekszy_mm: 0, diagnostyka_puli: diagShort });
+  assert.match(shortMsg, /dodaj kolejną płytę/i);
+  assert.doesNotMatch(shortMsg, /strict-2stage/i);
+
+  // Scenariusz 2: teoretycznie miejsce jest, ale brak ciągłego prostokąta w cutlist-multi
+  const diagFrag = { ...diagShort, brak_powierzchni: false, wszystkie_plyty_uzyte: true };
+  const fragReason = ctx.getSkippedCutlistReason({ id: 'miss1' }, 670, 610, { brak_najwiekszy_mm: 0, diagnostyka_puli: diagFrag });
+  assert.match(fragReason, /cutlist-multi/i);
+  assert.match(fragReason, /97×1035 mm/);
+  assert.doesNotMatch(fragReason, /strict-2stage/i);
+});
