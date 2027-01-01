@@ -16,7 +16,6 @@ import {
   createMaterial,
   createProject,
   duplicateProjectRecord,
-  getLastProjectId,
   loadLocalProjects,
   mergeProjectLists,
   saveLocalProjects,
@@ -46,13 +45,39 @@ function resolveActiveMaterial(project: Project, matId: string): Material {
   return project.materials.find((m) => m.id === matId) || project.materials[0];
 }
 
+function projectHasContent(project: Project): boolean {
+  return (project.materials || []).some(
+    (mat) =>
+      (mat.state?.itemGroups?.length ?? 0) > 0 ||
+      (mat.state?.availableSheets?.length ?? 0) > 0,
+  );
+}
+
+function readOpenProjectIdFromUrl(): string | null {
+  try {
+    const raw = new URLSearchParams(window.location.search).get('openProjectId');
+    const trimmed = raw ? raw.trim() : '';
+    return trimmed.length > 0 ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+function stripOpenProjectIdFromUrl(): void {
+  try {
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has('openProjectId')) return;
+    url.searchParams.delete('openProjectId');
+    const next = `${url.pathname}${url.search}${url.hash}`;
+    window.history.replaceState({}, '', next);
+  } catch {
+    // ignore history errors
+  }
+}
+
 function loadInitialProject(): { project: Project; list: Project[] } {
   const list = loadLocalProjects();
-  const lastId = getLastProjectId();
-  const project =
-    (lastId && list.find((p) => p.id === lastId)) ||
-    list[0] ||
-    createProject('Mój pierwszy projekt');
+  const project = createProject('Nowy projekt');
   return { project, list };
 }
 
@@ -94,6 +119,8 @@ export function useProjects({ engineReady, user, showToast }: UseProjectsOptions
   const cloudSaveTimerRef = useRef<number | null>(null);
   const cloudSyncedUidRef = useRef<string | null>(null);
   const initialAppliedRef = useRef(false);
+  const pendingOpenProjectIdRef = useRef<string | null>(readOpenProjectIdFromUrl());
+  const suppressAutosaveUntilRef = useRef<number>(0);
 
   useEffect(() => { projectRef.current = currentProject; }, [currentProject]);
   useEffect(() => { activeMatIdRef.current = activeMaterialId; }, [activeMaterialId]);
@@ -170,6 +197,9 @@ export function useProjects({ engineReady, user, showToast }: UseProjectsOptions
         name: overrideName?.trim() || captured.name,
         updatedAt: new Date().toISOString(),
       };
+      if (silent && !projectHasContent(updated)) {
+        return updated;
+      }
       projectRef.current = updated;
       setCurrentProject(updated);
 
@@ -195,6 +225,7 @@ export function useProjects({ engineReady, user, showToast }: UseProjectsOptions
   );
 
   const scheduleAutosave = useCallback(() => {
+    if (Date.now() < suppressAutosaveUntilRef.current) return;
     if (autosaveTimerRef.current !== null) {
       window.clearTimeout(autosaveTimerRef.current);
     }
@@ -233,21 +264,50 @@ export function useProjects({ engineReady, user, showToast }: UseProjectsOptions
     [],
   );
 
-  // Restore saved state once optimizer engine finishes mounting
+  // Always start with an empty configurator on mount
   useEffect(() => {
     if (!engineReady || initialAppliedRef.current) return;
     initialAppliedRef.current = true;
     const mat = resolveActiveMaterial(projectRef.current, activeMatIdRef.current);
-    if (
-      mat &&
-      ((mat.state?.itemGroups?.length ?? 0) > 0 || (mat.state?.availableSheets?.length ?? 0) > 0)
-    ) {
-      applyMaterialToEngine(projectRef.current, mat);
-    } else {
-      syncEngineGlobalsFromMaterial(mat);
-      refreshStatsFromEngine();
-    }
-  }, [engineReady, applyMaterialToEngine, refreshStatsFromEngine]);
+    syncEngineGlobalsFromMaterial(mat);
+    refreshStatsFromEngine();
+  }, [engineReady, refreshStatsFromEngine]);
+
+  // Load a specific project requested from the admin panel (?openProjectId=...)
+  useEffect(() => {
+    const targetId = pendingOpenProjectIdRef.current;
+    if (!targetId || !engineReady || !user || !user.emailVerified) return;
+    pendingOpenProjectIdRef.current = null;
+    stripOpenProjectIdFromUrl();
+
+    void cutlistFirebaseBridge
+      .getProjectById(targetId)
+      .then((found) => {
+        if (!found || !Array.isArray(found.materials) || !found.materials.length) {
+          showToast('Nie znaleziono wybranego projektu w chmurze.');
+          return;
+        }
+        const clonedMaterials = JSON.parse(JSON.stringify(found.materials)) as Material[];
+        const workingCopy: Project = {
+          id: generateId('proj'),
+          name: found.name || 'Projekt',
+          updatedAt: new Date().toISOString(),
+          activeMaterialId: clonedMaterials.some((m) => m.id === found.activeMaterialId)
+            ? found.activeMaterialId
+            : clonedMaterials[0].id,
+          materials: clonedMaterials,
+          source: 'local',
+        };
+        suppressAutosaveUntilRef.current = Date.now() + 2000;
+        const targetMat = resolveActiveMaterial(workingCopy, workingCopy.activeMaterialId);
+        applyMaterialToEngine(workingCopy, targetMat);
+        showToast(`Wczytano projekt: ${workingCopy.name} (kopia robocza)`);
+      })
+      .catch((err) => {
+        console.warn('[projects] Nie udało się wczytać projektu z chmury:', err);
+        showToast((err as Error)?.message || 'Nie udało się wczytać wybranego projektu.');
+      });
+  }, [engineReady, user, applyMaterialToEngine, showToast]);
 
   // Listen to engine state updates
   useEffect(() => {

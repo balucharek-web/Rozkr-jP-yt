@@ -97,6 +97,20 @@ export interface RawProjectInput {
   createdAt?: string;
 }
 
+export interface AdminProjectRecord {
+  id: string;
+  ownerId: string;
+  ownerEmail: string;
+  ownerDisplayName: string;
+  name: string;
+  activeMaterialId: string;
+  materials: Record<string, unknown>[];
+  itemCount: number;
+  materialCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 function normalizeEmail(raw: string): string {
   return String(raw || '').trim().toLowerCase();
 }
@@ -663,6 +677,108 @@ export const cutlistFirebaseBridge = {
       await deleteDoc(doc(db, 'projects', safeId));
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  },
+  async getProjectById(projectId: string): Promise<AdminProjectRecord | null> {
+    const fbUser = auth.currentUser;
+    if (!fbUser || !fbUser.emailVerified) {
+      throw new Error('Zaloguj się przez Google, aby wczytać projekt.');
+    }
+    const safeId = sanitizeDocId(projectId, 'proj');
+    const path = `projects/${safeId}`;
+    try {
+      const snap = await getDoc(doc(db, 'projects', safeId));
+      if (!snap.exists()) return null;
+      const data = snap.data();
+      const materials = Array.isArray(data.materials)
+        ? data.materials.filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
+        : [];
+      return {
+        id: snap.id,
+        ownerId: String(data.ownerId || '').trim(),
+        ownerEmail: '',
+        ownerDisplayName: '',
+        name: String(data.name || 'Projekt'),
+        activeMaterialId: String(data.activeMaterialId || ''),
+        materials,
+        itemCount: Number(data.itemCount) || 0,
+        materialCount: Number(data.materialCount) || materials.length || 1,
+        createdAt: toIsoString(data.createdAt) || '',
+        updatedAt: toIsoString(data.updatedAt) || '',
+      };
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, path);
+    }
+  },
+  async listAllProjectsForAdmin(): Promise<AdminProjectRecord[]> {
+    const fbUser = auth.currentUser;
+    if (!fbUser || !(await resolveIsAdmin(fbUser))) {
+      throw new Error('Brak uprawnień administratora.');
+    }
+    const path = 'projects';
+    try {
+      const [projSnap, usersSnap] = await Promise.all([
+        getDocs(query(collection(db, 'projects'), limit(100))),
+        getDocs(query(collection(db, 'users'), limit(100))).catch(() => null),
+      ]);
+
+      const usersMap = new Map<string, string>();
+      if (usersSnap) {
+        for (const uDoc of usersSnap.docs) {
+          const uData = uDoc.data();
+          usersMap.set(uDoc.id, String(uData.displayName || '').trim());
+        }
+      }
+
+      const ownerIds = Array.from(
+        new Set(
+          projSnap.docs
+            .map((d) => String(d.data().ownerId || '').trim())
+            .filter((uid) => uid.length > 0),
+        ),
+      );
+
+      const emailMap = new Map<string, string>();
+      await Promise.all(
+        ownerIds.map(async (uid) => {
+          if (!usersMap.has(uid)) return;
+          try {
+            const infoSnap = await getDoc(doc(db, 'users', uid, 'private', 'info'));
+            if (infoSnap.exists()) {
+              const em = String(infoSnap.data().email || '').trim();
+              if (em) emailMap.set(uid, em);
+            }
+          } catch {
+            // Ignoruj brak dokumentu prywatnego — wyświetlimy nazwę lub ID użytkownika.
+          }
+        }),
+      );
+
+      const list: AdminProjectRecord[] = projSnap.docs.map((d) => {
+        const data = d.data();
+        const ownerId = String(data.ownerId || '').trim();
+        const materials = Array.isArray(data.materials)
+          ? data.materials.filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
+          : [];
+        return {
+          id: d.id,
+          ownerId,
+          ownerEmail: emailMap.get(ownerId) || (ownerId === fbUser.uid ? normalizeEmail(fbUser.email || '') : ''),
+          ownerDisplayName: usersMap.get(ownerId) || (ownerId === fbUser.uid ? String(fbUser.displayName || '') : ''),
+          name: String(data.name || 'Projekt'),
+          activeMaterialId: String(data.activeMaterialId || ''),
+          materials,
+          itemCount: Number(data.itemCount) || 0,
+          materialCount: Number(data.materialCount) || materials.length || 1,
+          createdAt: toIsoString(data.createdAt) || '',
+          updatedAt: toIsoString(data.updatedAt) || '',
+        };
+      });
+
+      list.sort((a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime());
+      return list;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, path);
     }
   },
   // ── Wiadomości kontaktowe ────────────────────────────────────────────────

@@ -58,7 +58,7 @@
     button.danger:hover { background: #fef2f2; }
     button:disabled { opacity: .55; cursor: wait; }
     .summary {
-      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
       gap: 12px; margin-bottom: 18px;
     }
     .summary-card, .table-card {
@@ -141,6 +141,19 @@
     .settings-help { margin: 0 0 14px; color: var(--muted); font-size: 13px; }
     .add-user-form { display: grid; grid-template-columns: 1.4fr 1fr auto; gap: 10px; margin-bottom: 16px; }
     .add-domain-form { display: grid; grid-template-columns: 1.15fr 1fr 1.15fr auto; gap: 10px; margin-bottom: 16px; }
+    .projects-toolbar { display: grid; grid-template-columns: 1.6fr 1fr; gap: 10px; margin: 12px 0 14px; }
+    select {
+      border: 1px solid var(--border); border-radius: 8px; background: #fff;
+      color: var(--text); padding: 9px 13px; font: inherit;
+    }
+    .project-preview-body { display: flex; flex-direction: column; gap: 14px; width: 100%; align-items: stretch; justify-content: flex-start; }
+    .project-meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+    .project-meta-item { background: #fff; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+    .project-meta-label { display: block; color: var(--muted); font-size: 11px; margin-bottom: 2px; }
+    .project-mat-card { background: #fff; border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+    .project-mat-card h3 { margin: 0 0 8px; font-size: 15px; }
+    .project-mat-card table { min-width: 0; font-size: 13px; }
+    .project-mat-card th, .project-mat-card td { padding: 7px 10px; }
     .action-group { display: flex; gap: 6px; flex-wrap: wrap; }
     .login-wrap {
       max-width: 380px; margin: 14vh auto 0; background: var(--card);
@@ -157,10 +170,10 @@
       .toolbar { margin-top: 12px; display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
       .toolbar button:first-child { grid-column: 1 / -1; }
       .summary { grid-template-columns: 1fr; gap: 8px; }
-      .add-user-form, .add-domain-form { grid-template-columns: 1fr; }
+      .add-user-form, .add-domain-form, .projects-toolbar { grid-template-columns: 1fr; }
       .table-scroll { -webkit-overflow-scrolling: touch; }
-      button, input { min-height: 42px; }
-      input { font-size: 16px; }
+      button, input, select { min-height: 42px; }
+      input, select { font-size: 16px; }
       .login-wrap { margin: 8vh auto 0; padding: 24px 18px; }
     }
   </style>
