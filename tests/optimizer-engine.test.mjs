@@ -1032,3 +1032,228 @@ test('diagnostyka pominiętych formatek: nie wpisuje strict-2stage na sztywno i 
   assert.match(fragReason, /97×1035 mm/);
   assert.doesNotMatch(fragReason, /strict-2stage/i);
 });
+
+test('regresja ze zrzutu ekranu (410x730 i 460x450): etykiety boków zawsze odpowiadają faktycznym wymiarom r.w/r.h niezależnie od rotated i origW/origH', () => {
+  const ctx = loadEngineSandbox();
+  vm.runInContext(extractFunction(ENGINE_SOURCE, 'getPlacedRectDisplayDims'), ctx);
+
+  // Obrócona formatka z cutlistGuillotineSinglePass bez origW/origH nie może zamieniać boków
+  const rotNoOrig = ctx.getPlacedRectDisplayDims({ w: 460, h: 450, rotated: true });
+  assert.equal(rotNoOrig.w, 460);
+  assert.equal(rotNoOrig.h, 450);
+
+  // Formatka z niezsynchronizowanym origW/origH przy rotated=false również pokazuje rzeczywiste boki
+  const mismatchedOrig = ctx.getPlacedRectDisplayDims({ w: 410, h: 730, rotated: false, origW: 730, origH: 410 });
+  assert.equal(mismatchedOrig.w, 410);
+  assert.equal(mismatchedOrig.h, 730);
+
+  // Obrócona formatka z poprawnym origW/origH
+  const rotWithOrig = ctx.getPlacedRectDisplayDims({ w: 410, h: 730, rotated: true, origW: 730, origH: 410 });
+  assert.equal(rotWithOrig.w, 410);
+  assert.equal(rotWithOrig.h, 730);
+
+  // Wszystkie 4 miejsca rysowania muszą używać getPlacedRectDisplayDims zamiast odwróconego fallbacku
+  const matches = ENGINE_SOURCE.match(/const displayW = r\.rotated \? \(r\.origH \|\| r\.h\) : \(r\.origW \|\| r\.w\);/g) || [];
+  assert.equal(matches.length, 0, 'Znaleziono pozostałości błędnego wzoru displayW w renderowaniu');
+  const helperCalls = ENGINE_SOURCE.match(/getPlacedRectDisplayDims\(r\)/g) || [];
+  assert.ok(helperCalls.length >= 4, `Oczekiwano >= 4 wywołań getPlacedRectDisplayDims(r), znaleziono ${helperCalls.length}`);
+});
+
+test('exactGuillotineTailPack znajduje dokładne gilotynowe ułożenie dla <=12 formatek i odrzuca przekroczenia limitu lub pola', () => {
+  const ctx = loadEngineSandbox({
+    DIM_EPS: 0.01,
+    GEOM_TOL: 0.1,
+    sheetTrimMm: 0,
+    sheetGrainEnabled: false,
+    sheetGrainDirection: 'horizontal',
+    roundDim: (v) => Math.round(Number(v) || 0),
+    getSolverNowMs: () => Date.now(),
+    getItemPlacementDims: (item) => ({ w: item.w, h: item.h, rotated: false }),
+    createSheet: (w, h) => ({ sheetW: w, sheetH: h, rects: [], wastes: [] }),
+    calculateWastes: () => {},
+    rebuildCutPlanFromLayout: (sheet) => {
+      sheet.cutPlan = { mode: 'layout-slicing', steps: [{ stage: 1 }, { stage: 2 }] };
+    },
+    rectsOverlap: (a, b) => (
+      a.x < b.x + b.w - 0.1 && a.x + a.w > b.x + 0.1 &&
+      a.y < b.y + b.h - 0.1 && a.y + a.h > b.y + 0.1
+    ),
+  });
+  vm.runInContext(
+    [
+      extractFunction(ENGINE_SOURCE, 'validateSheetPhysicalFeasibility'),
+      extractFunction(ENGINE_SOURCE, 'exactGuillotineTailPack'),
+    ].join('\n\n'),
+    ctx,
+  );
+
+  // Wymaga obrotu jednej z formatek i dokładnego rzazu kerf=3
+  const items = [
+    { id: 'a', w: 600, h: 400 },
+    { id: 'b', w: 400, h: 397 }, // po obrocie 397x400 idealnie mieści się obok 600x400 (600+3+397 = 1000)
+    { id: 'c', w: 1000, h: 197 }, // pod spodem (400+3+197 = 600)
+  ];
+  const sheet = ctx.exactGuillotineTailPack(items, 1000, 600, 3, { maxNodes: 10000, maxMs: 120 });
+  assert.ok(sheet, 'exactGuillotineTailPack powinien znaleźć idealne dopasowanie 1000x600 z kerf=3');
+  assert.equal(sheet.strategy, 'exact-guillotine-bb');
+  assert.equal(sheet.rects.length, 3);
+  const placedB = sheet.rects.find((r) => r.id === 'b');
+  assert.ok(placedB && placedB.rotated === true && placedB.w === 397 && placedB.h === 400);
+  assert.equal(placedB.origW, 400);
+  assert.equal(placedB.origH, 397);
+  assert.equal(ctx.validateSheetPhysicalFeasibility(sheet, 3, { requireGuillotinePlan: true }).length, 0);
+
+  // Powyżej 12 formatek zwraca null (bezpieczny guard)
+  const thirteen = Array.from({ length: 13 }, (_, i) => ({ id: `i${i}`, w: 100, h: 100 }));
+  assert.equal(ctx.exactGuillotineTailPack(thirteen, 1000, 1000, 3), null);
+
+  // Suma pól z kerfem większa niż arkusz -> natychmiastowy null
+  const tooBig = [
+    { id: 'x1', w: 600, h: 600 },
+    { id: 'x2', w: 600, h: 600 },
+  ];
+  assert.equal(ctx.exactGuillotineTailPack(tooBig, 1000, 1000, 3), null);
+});
+
+test('DP do 24 grup oraz pure-JS dual-price Column Generation działają poprawnie i są podpięte do optimizeForMultipleSheets', () => {
+  assert.match(ENGINE_SOURCE, /if \(groupMap\.size > 24\) return null;/);
+  assert.doesNotMatch(ENGINE_SOURCE, /if \(groupMap\.size > 16\) return null;/);
+  assert.match(ENGINE_SOURCE, /runColumnGenerationMultiSheetPass\(sortedItems,\s*sortedSheets,\s*kerf,\s*effectiveTrimMm,\s*optimizationDeadlineMs\)/);
+
+  const ctx = loadEngineSandbox({
+    DIM_EPS: 0.01,
+    DIM_ROUND_FACTOR: 10,
+    GEOM_TOL: 0.1,
+    sheetGrainEnabled: false,
+    sheetGrainDirection: 'horizontal',
+    roundDim: (v) => Math.round(Number(v) || 0),
+    clamp0Dim: (v) => Math.max(0, Number(v) || 0),
+    getSolverNowMs: () => Date.now(),
+    isSolverTimeBudgetExpired: () => false,
+    getItemPlacementDims: (item) => ({ w: item.w, h: item.h, rotated: false }),
+    createSheet: (w, h) => ({ sheetW: w, sheetH: h, rects: [], wastes: [] }),
+    isUsableWasteDims: (w, h) => w >= 250 && h >= 250,
+    sortStrict2StageWastesByCutOrder: (w) => w,
+    subtractRectFromFree: () => [],
+    buildStrict2StageCutPlanSteps: () => [{ stage: 1, direction: 'horizontal' }],
+    buildCutPlanMetrics: () => ({ totalCuts: 1, setups: 1 }),
+    storeCutPlanInCache: () => {},
+    validateSheetPhysicalFeasibility: () => [],
+    summarizeOptimizationResult: (r, origCount) => ({
+      ...r,
+      originalSheetsCount: origCount,
+      usedSheetsCount: (r.sheets || []).length,
+    }),
+    compareStrict2StageResults: (a, b) => {
+      if (!a) return b;
+      if (!b) return a;
+      if ((b.skipped || 0) !== (a.skipped || 0)) return (b.skipped || 0) < (a.skipped || 0) ? b : a;
+      return (b.sheets || []).length < (a.sheets || []).length ? b : a;
+    },
+  });
+  vm.runInContext(
+    [
+      extractFunction(ENGINE_SOURCE, 'solveExact1DStripKnapsack'),
+      extractFunction(ENGINE_SOURCE, 'computeStrict2StageWastes'),
+      extractFunction(ENGINE_SOURCE, 'runColumnGenerationMultiSheetPass'),
+    ].join('\n\n'),
+    ctx,
+  );
+
+  const items = [
+    ...Array.from({ length: 4 }, (_, i) => ({ id: `A${i}`, w: 600, h: 400 })),
+    ...Array.from({ length: 4 }, (_, i) => ({ id: `B${i}`, w: 500, h: 350 })),
+  ];
+  const sheetTypes = [
+    { id: 's1', name: 'Płyta 1', w: 1200, h: 900, type: 'full' },
+    { id: 's2', name: 'Płyta 2', w: 1200, h: 900, type: 'full' },
+  ];
+
+  const res = ctx.runColumnGenerationMultiSheetPass(items, sheetTypes, 3, 0, Date.now() + 5000);
+  assert.ok(res, 'runColumnGenerationMultiSheetPass powinien zwrócić wynik dla jednolitych arkuszy i 8 formatek');
+  assert.equal(res.skipped, 0);
+  assert.ok(res.sheets.length >= 1 && res.sheets.length <= 2);
+  assert.equal(res.sheets[0].strategy, 'column-gen-dual');
+  assert.equal(res.sheets[0].cutPlan.mode, 'strict-2stage');
+});
+
+test('ALNS z deterministycznym PRNG jest powtarzalny i nigdy nie pogarsza wyniku bazowego', () => {
+  assert.match(ENGINE_SOURCE, /const alnsImproved = runAlnsMultiSheetImprovement\(bestResult,\s*sortedItems,\s*sortedSheets,\s*kerf,/);
+
+  const ctx = loadEngineSandbox({
+    panelSawStrict2Stage: false,
+    getSolverNowMs: () => Date.now(),
+    isSolverTimeBudgetExpired: () => false,
+    getOptimizationTarget: () => 'waste',
+    normalizeOptimizationTarget: (v) => v || 'waste',
+    getFirstCutDirection: () => 'auto',
+    getPlacedSheetItems: (rects, idToItem) => rects.map((r) => idToItem.get(r.id)).filter(Boolean),
+    buildLocalSheetTypeFromPlacedSheet: (sh, idx) => ({ id: `ls-${idx}`, w: sh.sheetW, h: sh.sheetH }),
+    validateSheetPhysicalFeasibility: () => [],
+    validateStrict2StageSheets: () => [],
+    isWorkshopQualityNotWorse: () => true,
+    summarizeOptimizationResult: (r, origCount) => {
+      const sheets = Array.isArray(r.sheets) ? r.sheets : [];
+      const totalWasteArea = sheets.reduce((s, sh) => {
+        const area = (sh.sheetW || 0) * (sh.sheetH || 0);
+        const used = (sh.rects || []).reduce((a, rc) => a + (rc.w || 0) * (rc.h || 0), 0);
+        return s + Math.max(0, area - used);
+      }, 0);
+      return { ...r, originalSheetsCount: origCount, totalWasteArea };
+    },
+    compareStrict2StageResults: (a, b) => {
+      if (!a) return b;
+      if (!b) return a;
+      if ((b.skipped || 0) !== (a.skipped || 0)) return (b.skipped || 0) < (a.skipped || 0) ? b : a;
+      if (b.sheets.length !== a.sheets.length) return b.sheets.length < a.sheets.length ? b : a;
+      return (b.totalWasteArea || 0) < (a.totalWasteArea || 0) ? b : a;
+    },
+    cutlistGuillotineMultiSheetMixedPack: (items, pool) => ({
+      sheets: [{ sheetW: pool[0].w, sheetH: pool[0].h, rects: items.map((it) => ({ id: it.id, x: 0, y: 0, w: it.w, h: it.h })) }],
+      skipped: 0,
+    }),
+    runGreedyMultiSheetPass: (items, pool) => ({
+      sheets: [
+        { sheetW: pool[0].w, sheetH: pool[0].h, rects: items.slice(0, 1).map((it) => ({ id: it.id, x: 0, y: 0, w: it.w, h: it.h })) },
+        { sheetW: pool[0].w, sheetH: pool[0].h, rects: items.slice(1).map((it) => ({ id: it.id, x: 0, y: 0, w: it.w, h: it.h })) },
+      ],
+      skipped: 0,
+    }),
+  });
+  vm.runInContext(
+    [
+      extractFunction(ENGINE_SOURCE, 'createSeededPrng'),
+      extractFunction(ENGINE_SOURCE, 'runAlnsMultiSheetImprovement'),
+    ].join('\n\n'),
+    ctx,
+  );
+
+  // Determinizm PRNG
+  const rng1 = ctx.createSeededPrng(12345);
+  const rng2 = ctx.createSeededPrng(12345);
+  const seq1 = [rng1(), rng1(), rng1(), rng1()];
+  const seq2 = [rng2(), rng2(), rng2(), rng2()];
+  assert.deepEqual(seq1, seq2);
+
+  // ALNS może zredukować 2 słabe płyty do 1 i zwraca identyczny wynik między przebiegami
+  const allItems = [
+    { id: 'p1', w: 400, h: 400 },
+    { id: 'p2', w: 400, h: 400 },
+  ];
+  const baseResult = {
+    sheets: [
+      { sheetW: 1000, sheetH: 1000, rects: [{ id: 'p1', x: 0, y: 0, w: 400, h: 400 }] },
+      { sheetW: 1000, sheetH: 1000, rects: [{ id: 'p2', x: 0, y: 0, w: 400, h: 400 }] },
+    ],
+    skipped: 0,
+    originalSheetsCount: 2,
+  };
+  const out1 = ctx.runAlnsMultiSheetImprovement(baseResult, allItems, [{ w: 1000, h: 1000 }, { w: 1000, h: 1000 }], 3, { iterations: 8, maxDurationMs: 500 });
+  const out2 = ctx.runAlnsMultiSheetImprovement(baseResult, allItems, [{ w: 1000, h: 1000 }, { w: 1000, h: 1000 }], 3, { iterations: 8, maxDurationMs: 500 });
+  assert.equal(out1.skipped, 0);
+  assert.ok(out1.sheets.length <= baseResult.sheets.length);
+  assert.equal(out1.sheets.length, out2.sheets.length);
+  assert.equal(out1.totalWasteArea, out2.totalWasteArea);
+  assert.equal(out1.searchKey, out2.searchKey);
+});
+

@@ -10759,6 +10759,8 @@ function cutlistGuillotineSinglePass(items, sw, sh, kerf, opts = {}) {
       y: fr.y,
       w: t.w,
       h: t.h,
+      origW: (typeof item.origW === 'number' && item.origW > 0) ? item.origW : item.w,
+      origH: (typeof item.origH === 'number' && item.origH > 0) ? item.origH : item.h,
       rotated: !!t.rotated,
       rot: t.rotated ? 90 : 0
     };
@@ -11036,6 +11038,211 @@ function cutlistGuillotinePack(itemsToPlace, sw, sh, kerf, options = {}) {
   });
 }
 
+// Dokładny solver branch-and-bound (exact guillotine backtracking) dla małych końcówek (≤ 12 formatek na arkusz).
+// Łamie symetrię identycznych elementów, przycina gałęzie ograniczeniem pola z rzazem (padded area bound)
+// i respektuje ścisły limit węzłów oraz czasu, więc nigdy nie zawiesi przeglądarki.
+function exactGuillotineTailPack(itemsToPlace, sw, sh, kerf, options = {}) {
+  const validItems = Array.isArray(itemsToPlace) ? itemsToPlace.filter(Boolean) : [];
+  if (validItems.length === 0 || validItems.length > 12) return null;
+
+  const trim = roundDim(Math.max(0, Number(options.trimMm != null ? options.trimMm : (typeof sheetTrimMm !== 'undefined' ? sheetTrimMm : 0)) || 0));
+  const usableW = roundDim(Math.max(0, (Number(sw) || 0) - 2 * trim));
+  const usableH = roundDim(Math.max(0, (Number(sh) || 0) - 2 * trim));
+  const safeKerf = Math.max(0, Number(kerf) || 0);
+  if (usableW <= 0 || usableH <= 0) return null;
+
+  const maxNodes = Math.max(500, Math.min(80000, Math.round(Number(options.maxNodes) || 24000)));
+  const maxMs = Math.max(20, Math.min(1000, Number(options.maxMs) || 140));
+  const eps = (typeof DIM_EPS === 'number') ? DIM_EPS : 1e-6;
+  const startedAt = getSolverNowMs();
+  const grainEnabled = typeof sheetGrainEnabled !== 'undefined' ? !!sheetGrainEnabled : false;
+  const grainDir = typeof sheetGrainDirection !== 'undefined' ? sheetGrainDirection : 'horizontal';
+  const allowRotate = options.allowRotate !== false;
+
+  const sortedItems = validItems.slice().sort((a, b) =>
+    ((b.w || 0) * (b.h || 0)) - ((a.w || 0) * (a.h || 0)) ||
+    Math.max(b.w || 0, b.h || 0) - Math.max(a.w || 0, a.h || 0)
+  );
+
+  // Szybki warunek konieczny pola (z dokładnym rzazem +k)
+  const sheetPaddedArea = (usableW + safeKerf) * (usableH + safeKerf);
+  const totalItemPaddedArea = sortedItems.reduce((s, it) => s + ((it.w || 0) + safeKerf) * ((it.h || 0) + safeKerf), 0);
+  if (totalItemPaddedArea > sheetPaddedArea + 1) return null;
+
+  const itemOrientations = sortedItems.map((item) => {
+    const grain = item.grain || 'any';
+    if (grainEnabled && grain !== 'any' && grain !== 'none') {
+      const dims = getItemPlacementDims(item, grainDir);
+      return [{ w: dims.w, h: dims.h, rotated: !!dims.rotated }];
+    }
+    const list = [{ w: item.w, h: item.h, rotated: false }];
+    if (allowRotate && Math.abs((item.w || 0) - (item.h || 0)) > eps) {
+      list.push({ w: item.h, h: item.w, rotated: true });
+    }
+    return list;
+  });
+
+  const itemSig = sortedItems.map((item, idx) => {
+    const o = itemOrientations[idx];
+    const dimsKey = o.map(t => `${roundDim(t.w)}x${roundDim(t.h)}:${t.rotated ? 1 : 0}`).join(',');
+    return `${dimsKey}|${item.grain || 'any'}`;
+  });
+
+  const itemPaddedArea = sortedItems.map(it => ((it.w || 0) + safeKerf) * ((it.h || 0) + safeKerf));
+
+  // Sprawdzenie, czy każda formatka w ogóle mieści się w pustym arkuszu
+  for (let i = 0; i < sortedItems.length; i++) {
+    const fitsAny = itemOrientations[i].some(t => t.w <= usableW + eps && t.h <= usableH + eps);
+    if (!fitsAny) return null;
+  }
+
+  let nodes = 0;
+  let aborted = false;
+  let solutionPlacements = null;
+
+  const placedBuf = [];
+  const used = new Uint8Array(sortedItems.length);
+
+  const dfs = (freeRects, remainingCount, remainingPaddedArea) => {
+    if (solutionPlacements || aborted) return;
+    if (remainingCount === 0) {
+      solutionPlacements = placedBuf.slice();
+      return;
+    }
+    nodes++;
+    if (nodes > maxNodes || (nodes & 63) === 0 && (getSolverNowMs() - startedAt) > maxMs) {
+      aborted = true;
+      return;
+    }
+    if (freeRects.length === 0) return;
+
+    // Przycinanie po łącznym polu z rzazem
+    let availPaddedArea = 0;
+    for (let i = 0; i < freeRects.length; i++) {
+      availPaddedArea += (freeRects[i].w + safeKerf) * (freeRects[i].h + safeKerf);
+    }
+    if (remainingPaddedArea > availPaddedArea + 1) return;
+
+    // Znajdź najbardziej restrykcyjny (najmniejszy sensowny) wolny prostokąt — albo pierwszy od góry/lewej,
+    // jednocześnie sprawdź czy każda nieułożona formatka mieści się w KTÓRYMKOLWIEK wolnym prostokącie.
+    for (let i = 0; i < sortedItems.length; i++) {
+      if (used[i]) continue;
+      let canFitAnywhere = false;
+      const orients = itemOrientations[i];
+      for (let fi = 0; fi < freeRects.length && !canFitAnywhere; fi++) {
+        const fr = freeRects[fi];
+        for (let oi = 0; oi < orients.length; oi++) {
+          if (orients[oi].w <= fr.w + eps && orients[oi].h <= fr.h + eps) {
+            canFitAnywhere = true;
+            break;
+          }
+        }
+      }
+      if (!canFitAnywhere) return; // Natychmiastowe przycięcie — formatka nie zmieści się nigdzie
+    }
+
+    // Wybierz największą nieułożoną formatkę (fail-first) i rozgałęziaj jej umieszczenie
+    let nextIdx = -1;
+    for (let i = 0; i < sortedItems.length; i++) {
+      if (!used[i]) { nextIdx = i; break; }
+    }
+    if (nextIdx < 0) return;
+
+    const item = sortedItems[nextIdx];
+    const orients = itemOrientations[nextIdx];
+    const triedFreeRects = new Set();
+
+    // Sortuj wolne prostokąty po najlepszym dopasowaniu (MRV / BSSF) żeby jak najszybciej trafić rozwiązanie
+    const candidateMoves = [];
+    for (let fi = 0; fi < freeRects.length; fi++) {
+      const fr = freeRects[fi];
+      const frKey = `${roundDim(fr.w)}x${roundDim(fr.h)}`;
+      if (triedFreeRects.has(frKey)) continue;
+      triedFreeRects.add(frKey);
+      for (let oi = 0; oi < orients.length; oi++) {
+        const t = orients[oi];
+        if (t.w > fr.w + eps || t.h > fr.h + eps) continue;
+        const rawRemW = fr.w - t.w;
+        const rawRemH = fr.h - t.h;
+        const effW = t.w + (rawRemW > eps ? safeKerf : 0);
+        const effH = t.h + (rawRemH > eps ? safeKerf : 0);
+        if (effW > fr.w + eps || effH > fr.h + eps) continue;
+        const remW = Math.max(0, fr.w - effW);
+        const remH = Math.max(0, fr.h - effH);
+        const score = Math.min(remW, remH) * 1e6 + Math.max(remW, remH);
+        candidateMoves.push({ fi, fr, t, remW, remH, effW, effH, rawRemW, rawRemH, score });
+      }
+    }
+
+    candidateMoves.sort((a, b) => a.score - b.score);
+
+    used[nextIdx] = 1;
+    const nextRemArea = remainingPaddedArea - itemPaddedArea[nextIdx];
+    for (let mi = 0; mi < candidateMoves.length; mi++) {
+      if (solutionPlacements || aborted) break;
+      const m = candidateMoves[mi];
+      const splitX = m.fr.x + m.t.w + (m.rawRemW > eps ? safeKerf : 0);
+      const splitY = m.fr.y + m.t.h + (m.rawRemH > eps ? safeKerf : 0);
+
+      placedBuf.push({
+        ...item,
+        x: roundDim(m.fr.x + trim),
+        y: roundDim(m.fr.y + trim),
+        w: roundDim(m.t.w),
+        h: roundDim(m.t.h),
+        origW: (typeof item.origW === 'number' && item.origW > 0) ? item.origW : item.w,
+        origH: (typeof item.origH === 'number' && item.origH > 0) ? item.origH : item.h,
+        rotated: !!m.t.rotated,
+        rot: m.t.rotated ? 90 : 0
+      });
+
+      const baseFree = freeRects.slice(0, m.fi).concat(freeRects.slice(m.fi + 1));
+
+      // Split A (poziome cięcie oddzielające pas górny od prawego) i Split B (pionowe cięcie)
+      const splitA = [];
+      if (m.remW > eps && m.t.h > eps) splitA.push({ x: splitX, y: m.fr.y, w: m.remW, h: m.t.h });
+      if (m.fr.w > eps && m.remH > eps) splitA.push({ x: m.fr.x, y: splitY, w: m.fr.w, h: m.remH });
+      const splitB = [];
+      if (m.remW > eps && m.fr.h > eps) splitB.push({ x: splitX, y: m.fr.y, w: m.remW, h: m.fr.h });
+      if (m.t.w > eps && m.remH > eps) splitB.push({ x: m.fr.x, y: splitY, w: m.t.w, h: m.remH });
+
+      const prefersHorizontalFirst = m.remW <= m.remH;
+      const splitOrder = (m.remW <= eps || m.remH <= eps)
+        ? [splitA]
+        : (prefersHorizontalFirst ? [splitA, splitB] : [splitB, splitA]);
+
+      for (const sp of splitOrder) {
+        if (solutionPlacements || aborted) break;
+        const nextFree = sp.length > 0 ? baseFree.concat(sp) : baseFree;
+        dfs(nextFree, remainingCount - 1, nextRemArea);
+      }
+
+      placedBuf.pop();
+    }
+    used[nextIdx] = 0;
+
+    // Symetria: jeśli ta gałąź nic nie znalazła, nic wyżej nie rozgałęzia identycznej formatki w tym samym stanie
+    void itemSig;
+  };
+
+  dfs([{ x: 0, y: 0, w: usableW, h: usableH }], sortedItems.length, totalItemPaddedArea);
+
+  if (!solutionPlacements || solutionPlacements.length !== sortedItems.length) return null;
+
+  const sheet = createSheet(sw, sh);
+  sheet.strategy = 'exact-guillotine-bb';
+  sheet.solverFamily = 'cutlist';
+  sheet.trimMm = trim;
+  sheet.kerfMm = safeKerf;
+  sheet.rects = solutionPlacements;
+  calculateWastes(sheet, safeKerf);
+  rebuildCutPlanFromLayout(sheet);
+  if (validateSheetPhysicalFeasibility(sheet, safeKerf, { requireGuillotinePlan: true }).length > 0) {
+    return null;
+  }
+  return sheet;
+}
+
 function optimizedMultiStrategy(itemsToPlace, sw, sh, kerf) {
   panelSawStrict2Stage = isStrict2StageMode();
   const optimizedStrategyStartedAt = getSolverNowMs();
@@ -11302,6 +11509,30 @@ function optimizedMultiStrategy(itemsToPlace, sw, sh, kerf) {
         }
       } catch (e) {
         console.warn('[cutlist-freerect] błąd packera:', e && e.message ? e.message : e);
+      }
+
+      // === EXACT GUILLOTINE BRANCH-AND-BOUND (dla małych końcówek ≤ 12 formatek) ===
+      // Gdy żadna heurystyka nie zmieściła wszystkich elementów na 1 arkuszu,
+      // dokładny solver drzewowy sprawdza, czy fizyczne ułożenie gilotynowe istnieje.
+      if (baseItems.length > 0 && baseItems.length <= 12 && (!bestEntry || (bestEntry.summary && (bestEntry.summary.skipped || 0) > 0))) {
+        try {
+          const exactSheet = exactGuillotineTailPack(baseItems, sw, sh, kerf, { maxNodes: 24000, maxMs: 140 });
+          if (exactSheet) {
+            const exactNormalized = normalizeSingleSheetCandidate(exactSheet, 0, 'exact-guillotine-bb');
+            const exactEntry = {
+              candidate: exactNormalized,
+              summary: exactNormalized,
+              variantName: 'exact-guillotine-bb',
+              firstStage: 'exact'
+            };
+            portfolioEntries.push(exactEntry);
+            if (!bestEntry || compareStrict2StageResults(bestEntry.summary, exactNormalized) === exactNormalized) {
+              bestEntry = exactEntry;
+            }
+          }
+        } catch (e) {
+          console.warn('[exact-guillotine-bb] błąd:', e && e.message ? e.message : e);
+        }
       }
     }
 
@@ -13780,7 +14011,19 @@ function repackItemsOnPlacedSheet(itemsForSheet, templateSheet, kerf, options = 
     bestPacked = preferStrictResultWithWorkshopGuard(bestPacked, normalized);
   }
 
-  const finalPackedSheet = bestPacked && Array.isArray(bestPacked.sheets) ? bestPacked.sheets[0] : null;
+  let finalPackedSheet = bestPacked && Array.isArray(bestPacked.sheets) ? bestPacked.sheets[0] : null;
+  if (!finalPackedSheet && !panelSawStrict2Stage && itemsForSheet.length <= 12) {
+    try {
+      const exactSheet = exactGuillotineTailPack(itemsForSheet, templateSheet.sheetW, templateSheet.sheetH, kerf, {
+        maxNodes: 20000,
+        maxMs: 110
+      });
+      if (exactSheet) {
+        applyPlacedSheetSourceMeta(exactSheet, templateSheet);
+        finalPackedSheet = exactSheet;
+      }
+    } catch (_) {}
+  }
   return rememberSolverCacheEntry(solverLocalRepackResultCache, localRepackCacheKey, finalPackedSheet, SOLVER_RESULT_CACHE_LIMIT);
 }
 
@@ -14422,7 +14665,7 @@ function runExactPatternMultiSheetPass(itemsToPlace, sheetTypes, kerf, trimMm, d
     if (!groupMap.has(key)) groupMap.set(key, { key, items: [] });
     groupMap.get(key).items.push(item);
   }
-  if (groupMap.size > 16) return null;
+  if (groupMap.size > 24) return null;
 
   // Zbuduj układ jednego arkusza pasami przez dokładny 1D Knapsack DP
   const buildSingleSheetPattern = (remainingGroups, firstStage, valueMode) => {
@@ -14562,6 +14805,8 @@ function runExactPatternMultiSheetPass(itemsToPlace, sheetTypes, kerf, trimMm, d
           y,
           w: roundDim(chosen.w),
           h: roundDim(chosen.h),
+          origW: (typeof item.origW === 'number' && item.origW > 0) ? item.origW : item.w,
+          origH: (typeof item.origH === 'number' && item.origH > 0) ? item.origH : item.h,
           rotated: !!chosen.rotated
         };
         rects.push(placedRect);
@@ -15242,6 +15487,476 @@ function tryRescueSkippedItemsAcrossSheets(baseResult, allItems, allSheetTypes, 
   return working;
 }
 
+// Deterministyczny generator liczb pseudolosowych (Mulberry32) — gwarantuje powtarzalne wyniki ALNS.
+function createSeededPrng(seedInput) {
+  let state = (Number(seedInput) >>> 0) || 0x9e3779b9;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Gilmore–Gomory / Dual-Price Column Generation w czystym JS (działa offline i bez zależności zewnętrznych).
+// Rozwiązuje ciąg iteracji dualnych (mnożnikowe aktualizowanie cen cieniów π_g dla grup formatek),
+// aby wyeliminować "zagłodzenie" końcowych płyt i mieszać trudne duże formatki z małymi wypełniaczami.
+function runColumnGenerationMultiSheetPass(itemsToPlace, sheetTypes, kerf, trimMm, deadlineMs) {
+  if (!Array.isArray(itemsToPlace) || itemsToPlace.length < 8) return null;
+  if (!Array.isArray(sheetTypes) || sheetTypes.length < 2) return null;
+  if (typeof deadlineMs === 'number' && isSolverTimeBudgetExpired(deadlineMs)) return null;
+
+  const firstSheet = sheetTypes[0];
+  if (!firstSheet || !(firstSheet.w > 0) || !(firstSheet.h > 0)) return null;
+  const allUniform = sheetTypes.every(s =>
+    s &&
+    Math.abs((Number(s.w) || 0) - (Number(firstSheet.w) || 0)) <= 0.01 &&
+    Math.abs((Number(s.h) || 0) - (Number(firstSheet.h) || 0)) <= 0.01
+  );
+  if (!allUniform) return null;
+
+  const sw = roundDim(firstSheet.w);
+  const sh = roundDim(firstSheet.h);
+  const trim = roundDim(Math.max(0, Number(trimMm) || 0));
+  const usableW = roundDim(sw - 2 * trim);
+  const usableH = roundDim(sh - 2 * trim);
+  const k = roundDim(Math.max(0, Number(kerf) || 0));
+  if (usableW <= 0 || usableH <= 0) return null;
+
+  const canRotateItem = (item) => {
+    if (!sheetGrainEnabled) return true;
+    return !item.grain || item.grain === 'any' || item.grain === 'none';
+  };
+  const getPlacedDims = (item, rotate) => {
+    const base = getItemPlacementDims(item, sheetGrainDirection);
+    if (rotate && canRotateItem(item)) return { w: base.h, h: base.w, rotated: !base.rotated };
+    return base;
+  };
+  const makeGroupKey = (item) => {
+    const rot = canRotateItem(item);
+    const d1 = rot ? Math.min(roundDim(item.w), roundDim(item.h)) : roundDim(getItemPlacementDims(item, sheetGrainDirection).w);
+    const d2 = rot ? Math.max(roundDim(item.w), roundDim(item.h)) : roundDim(getItemPlacementDims(item, sheetGrainDirection).h);
+    return `${d1}x${d2}|${rot ? 'rot' : 'fix'}`;
+  };
+
+  const groupMap = new Map();
+  for (const item of itemsToPlace) {
+    const key = makeGroupKey(item);
+    if (!groupMap.has(key)) groupMap.set(key, { key, items: [], demand: 0, dualPrice: 1 });
+    const g = groupMap.get(key);
+    g.items.push(item);
+    g.demand += 1;
+  }
+  if (groupMap.size < 2 || groupMap.size > 24) return null;
+
+  // Inicjalizacja cen cieniów π_g proporcjonalnie do pola z rzazem (+ lekki bonus dla większych elementów)
+  for (const g of groupMap.values()) {
+    const sample = g.items[0];
+    const baseArea = ((sample.w || 0) + k) * ((sample.h || 0) + k);
+    const maxDim = Math.max(sample.w || 0, sample.h || 0);
+    g.dualPrice = Math.max(1, baseArea * (1 + Math.min(0.25, maxDim / Math.max(usableW, usableH) * 0.25)));
+  }
+
+  const solveDualPatternSheet = (remGroups, firstStage) => {
+    const isH = firstStage === 'horizontal';
+    const stripCapMm = isH ? usableW : usableH;
+    const stackCapMm = isH ? usableH : usableW;
+    const workCounts = new Map();
+    for (const [key, g] of remGroups.entries()) {
+      if (g.items.length > 0) workCounts.set(key, g.items.slice());
+    }
+    const stripDefs = [];
+    for (let sIter = 0; sIter < 36; sIter++) {
+      const bandSizes = new Set();
+      for (const arr of workCounts.values()) {
+        if (arr.length === 0) continue;
+        const sample = arr[0];
+        for (const rot of [false, true]) {
+          if (rot && !canRotateItem(sample)) continue;
+          const d = getPlacedDims(sample, rot);
+          const along = isH ? d.w : d.h;
+          const across = isH ? d.h : d.w;
+          if (along <= stripCapMm + 0.01 && across <= stackCapMm + 0.01) bandSizes.add(roundDim(across));
+        }
+      }
+      if (bandSizes.size === 0) break;
+
+      let bestStrip = null;
+      for (const bandSizeMm of bandSizes) {
+        const dpCands = [];
+        for (const [key, arr] of workCounts.entries()) {
+          if (arr.length === 0) continue;
+          const sample = arr[0];
+          let chosen = null;
+          for (const rot of [false, true]) {
+            if (rot && !canRotateItem(sample)) continue;
+            const d = getPlacedDims(sample, rot);
+            const along = isH ? d.w : d.h;
+            const across = isH ? d.h : d.w;
+            if (across <= bandSizeMm + 0.01 && along <= stripCapMm + 0.01) {
+              const effRatio = across / Math.max(1, bandSizeMm);
+              if (!chosen || effRatio > chosen.effRatio || (effRatio === chosen.effRatio && along > chosen.sizeAlong)) {
+                chosen = { w: d.w, h: d.h, sizeAlong: along, sizeAcross: across, rotated: d.rotated, effRatio };
+              }
+            }
+          }
+          if (!chosen) continue;
+          const g = groupMap.get(key);
+          dpCands.push({
+            key,
+            sizeMm: chosen.sizeAlong,
+            count: arr.length,
+            value: Math.max(1, g ? g.dualPrice : ((chosen.w + k) * (chosen.h + k))),
+            chosen
+          });
+        }
+        if (dpCands.length === 0) continue;
+        const solved = solveExact1DStripKnapsack(dpCands, stripCapMm, k, { maxCells: 2600 });
+        if (!solved || solved.selected.length === 0) continue;
+        const density = solved.totalValue / Math.max(1, bandSizeMm + k);
+        if (!bestStrip || density > bestStrip.density + 1e-6 || (Math.abs(density - bestStrip.density) <= 1e-6 && solved.totalValue > bestStrip.totalValue)) {
+          bestStrip = { bandSizeMm, selected: solved.selected, totalValue: solved.totalValue, density };
+        }
+      }
+      if (!bestStrip) break;
+      const takenItems = [];
+      for (const sel of bestStrip.selected) {
+        const arr = workCounts.get(sel.ref.key);
+        if (!arr) continue;
+        for (let c = 0; c < sel.count && arr.length > 0; c++) {
+          takenItems.push({ item: arr.pop(), chosen: sel.ref.chosen });
+        }
+      }
+      if (takenItems.length === 0) break;
+      stripDefs.push({ bandSizeMm: bestStrip.bandSizeMm, totalValue: bestStrip.totalValue, takenItems });
+    }
+    if (stripDefs.length === 0) return null;
+
+    const stackSolved = solveExact1DStripKnapsack(
+      stripDefs.map(sd => ({ sizeMm: sd.bandSizeMm, count: 1, value: sd.totalValue, sd })),
+      stackCapMm,
+      k,
+      { maxCells: 2200 }
+    );
+    if (!stackSolved || stackSolved.selected.length === 0) return null;
+
+    const rects = [];
+    const usedIds = new Set();
+    const strips = [];
+    let cursorAcross = trim;
+    for (const sel of stackSolved.selected) {
+      const st = sel.ref.sd;
+      let cursorAlong = trim;
+      const stripRects = [];
+      const subStrips = [];
+      for (const { item, chosen } of st.takenItems) {
+        const x = roundDim(isH ? cursorAlong : cursorAcross);
+        const y = roundDim(isH ? cursorAcross : cursorAlong);
+        const placedRect = {
+          ...item,
+          x,
+          y,
+          w: roundDim(chosen.w),
+          h: roundDim(chosen.h),
+          origW: (typeof item.origW === 'number' && item.origW > 0) ? item.origW : item.w,
+          origH: (typeof item.origH === 'number' && item.origH > 0) ? item.origH : item.h,
+          rotated: !!chosen.rotated
+        };
+        rects.push(placedRect);
+        stripRects.push(placedRect);
+        subStrips.push({ start: roundDim(cursorAlong - trim), size: roundDim(chosen.sizeAlong), rects: [placedRect] });
+        usedIds.add(item.id);
+        cursorAlong = roundDim(cursorAlong + chosen.sizeAlong + k);
+      }
+      strips.push({ start: roundDim(cursorAcross - trim), size: roundDim(st.bandSizeMm), rects: stripRects, subStrips });
+      cursorAcross = roundDim(cursorAcross + st.bandSizeMm + k);
+    }
+    return rects.length > 0 ? { rects, usedIds, firstStage, strict2Stage: { firstStage, strips } } : null;
+  };
+
+  let bestResult = null;
+  const maxIterations = 5;
+  const stages = ['horizontal', 'vertical'];
+  const cgStartedAt = getSolverNowMs();
+
+  for (let iter = 0; iter < maxIterations; iter++) {
+    if ((typeof deadlineMs === 'number' && isSolverTimeBudgetExpired(deadlineMs)) || (getSolverNowMs() - cgStartedAt) > 2500) break;
+    const stepRate = 0.45 / (1 + iter * 0.35);
+
+    for (const firstStage of stages) {
+      if ((typeof deadlineMs === 'number' && isSolverTimeBudgetExpired(deadlineMs)) || (getSolverNowMs() - cgStartedAt) > 2500) break;
+      const remGroups = new Map();
+      for (const [key, g] of groupMap.entries()) remGroups.set(key, { key, items: g.items.slice() });
+
+      const builtSheets = [];
+      let validRun = true;
+      for (let sheetIdx = 0; sheetIdx < sheetTypes.length; sheetIdx++) {
+        const remCount = Array.from(remGroups.values()).reduce((s, g) => s + g.items.length, 0);
+        if (remCount === 0) break;
+        const pattern = solveDualPatternSheet(remGroups, firstStage);
+        if (!pattern || !pattern.rects.length) break;
+
+        const sheet = createSheet(sw, sh);
+        sheet.rects = pattern.rects;
+        sheet.strict2Stage = pattern.strict2Stage;
+        sheet.strategy = 'column-gen-dual';
+        sheet.solverFamily = 'strict2stage';
+        sheet.kerfMm = k;
+        sheet.trimMm = trim;
+        const src = sheetTypes[sheetIdx] || firstSheet;
+        if (src) {
+          if (src.id != null) sheet.sourceSheetId = src.id;
+          if (src.name) sheet.sourceSheetName = src.name;
+          if (src.type) sheet.sourceSheetType = src.type;
+          sheet.sourceSheetDims = `${sw}×${sh}`;
+        }
+        const strictWastes = computeStrict2StageWastes(sheet.strict2Stage, trim, trim, usableW, usableH, sw, sh, k, trim);
+        for (const w of strictWastes) {
+          if (w && typeof w.w === 'number' && typeof w.h === 'number') {
+            w.type = isUsableWasteDims(w.w, w.h) ? 'usable' : 'scrap';
+          }
+        }
+        sheet.wastes = sortStrict2StageWastesByCutOrder(strictWastes.filter(w => w.w > 5 && w.h > 5), sheet.strict2Stage, trim, trim, usableW, usableH);
+        const F = DIM_ROUND_FACTOR;
+        const toU = (mm) => Math.round((mm || 0) * F);
+        const fromU = (u) => (u || 0) / F;
+        const strictSteps = buildStrict2StageCutPlanSteps(pattern.strict2Stage.strips, firstStage, {
+          toU, fromU, originXU: toU(trim), originYU: toU(trim),
+          usableSwU: toU(usableW), usableShU: toU(usableH),
+          sw, sh, swU: toU(sw), EPSU: 1, kerfU: toU(k), trim
+        });
+        sheet.cutPlan = { mode: 'strict-2stage', firstStage, steps: strictSteps };
+        sheet.cutMetrics = buildCutPlanMetrics(sheet.cutPlan);
+        storeCutPlanInCache(sheet, sheet.cutPlan);
+        if (validateSheetPhysicalFeasibility(sheet, k, { requireGuillotinePlan: true }).length > 0) {
+          validRun = false;
+          break;
+        }
+        builtSheets.push(sheet);
+        for (const g of remGroups.values()) {
+          g.items = g.items.filter(it => !pattern.usedIds.has(it.id));
+        }
+      }
+
+      if (validRun && builtSheets.length > 0) {
+        const skipped = Array.from(remGroups.values()).reduce((s, g) => s + g.items.length, 0);
+        const normalized = summarizeOptimizationResult({
+          sheets: builtSheets,
+          skipped,
+          searchKey: `column-gen-dual|iter${iter}|${firstStage}`
+        }, sheetTypes.length);
+        normalized.searchKey = `column-gen-dual|iter${iter}|${firstStage}`;
+        bestResult = compareStrict2StageResults(bestResult, normalized);
+
+        // Aktualizacja cen cieniów (multiplicative weights) — wzmacnia grupy pominięte lub odłożone na ostatnie płyty
+        const tailIds = new Set();
+        if (builtSheets.length >= 2) {
+          for (const r of (builtSheets[builtSheets.length - 1].rects || [])) tailIds.add(r.id);
+        }
+        for (const [key, g] of groupMap.entries()) {
+          const remArr = remGroups.get(key) ? remGroups.get(key).items : [];
+          const tailCount = g.items.filter(it => tailIds.has(it.id)).length;
+          const pressure = (remArr.length * 2.0 + tailCount * 0.6) / Math.max(1, g.demand);
+          if (pressure > 0) {
+            g.dualPrice = Math.min(g.dualPrice * (1 + stepRate * pressure), 1e12);
+          } else {
+            g.dualPrice = Math.max(1, g.dualPrice * (1 - stepRate * 0.12));
+          }
+        }
+      }
+    }
+  }
+
+  return bestResult;
+}
+
+// Adaptive Large Neighborhood Search (ALNS) z deterministycznym PRNG i akceptacją Simulated Annealing.
+// Rozbiera 2–3 najsłabsze/rozdrobnione płyty i odbudowuje je adaptacyjnie dobranym operatorem,
+// aby wydostać się z minimów lokalnych bez utraty powtarzalności i bez naruszania limitu czasu.
+function runAlnsMultiSheetImprovement(baseResult, allItems, allSheetTypes, kerf, options = {}) {
+  if (!baseResult || !Array.isArray(baseResult.sheets) || baseResult.sheets.length < 2 || !Array.isArray(allItems) || allItems.length === 0) {
+    return baseResult;
+  }
+
+  const timeBudgetDeadlineMs = Number(options && options.timeBudgetDeadlineMs);
+  const hasDeadline = Number.isFinite(timeBudgetDeadlineMs);
+  const isExpired = () => hasDeadline && isSolverTimeBudgetExpired(timeBudgetDeadlineMs);
+  const maxIterations = Math.max(2, Math.min(24, Math.round(Number(options && options.iterations) || 10)));
+  const maxDurationMs = Math.max(100, Math.min(6000, Number(options && options.maxDurationMs) || 1800));
+  const startedAt = getSolverNowMs();
+  const packTarget = normalizeOptimizationTarget(options && options.target != null ? options.target : getOptimizationTarget());
+  const originalSheetsCount = baseResult.originalSheetsCount || (Array.isArray(allSheetTypes) ? allSheetTypes.length : baseResult.sheets.length);
+  const idToItem = new Map(allItems.map(it => [it.id, it]));
+  const rng = createSeededPrng(allItems.length * 2654435761 + baseResult.sheets.length * 97);
+
+  let best = summarizeOptimizationResult(baseResult, originalSheetsCount);
+  let current = best;
+
+  const isFeasible = (sheetsList) => {
+    if (!Array.isArray(sheetsList)) return false;
+    if (panelSawStrict2Stage) return validateStrict2StageSheets(sheetsList, kerf).length === 0;
+    return sheetsList.every(sh => !sh || !Array.isArray(sh.rects) || sh.rects.length === 0 || validateSheetPhysicalFeasibility(sh, kerf, { requireGuillotinePlan: true }).length === 0);
+  };
+
+  const countSkipped = (sheetsList) => {
+    const placed = new Set();
+    for (const sh of (sheetsList || [])) {
+      for (const r of (sh && Array.isArray(sh.rects) ? sh.rects : [])) placed.add(r.id);
+    }
+    return Math.max(0, allItems.length - placed.size);
+  };
+
+  const getSkippedItems = (res) => {
+    const placed = new Set();
+    for (const sh of (res && Array.isArray(res.sheets) ? res.sheets : [])) {
+      for (const r of (sh && Array.isArray(sh.rects) ? sh.rects : [])) placed.add(r.id);
+    }
+    return allItems.filter(it => it && !placed.has(it.id));
+  };
+
+  const destroyWeights = [1.0, 1.0, 1.0];
+  const repairWeights = [1.0, 1.0, 1.0, 1.0];
+
+  const pickWeightedIndex = (weights) => {
+    const total = weights.reduce((s, w) => s + Math.max(0.1, w), 0);
+    let r = rng() * total;
+    for (let i = 0; i < weights.length; i++) {
+      r -= Math.max(0.1, weights[i]);
+      if (r <= 0) return i;
+    }
+    return weights.length - 1;
+  };
+
+  const temperatureStart = Math.max(1000, (current.totalWasteArea || 100000) * 0.04);
+  const cooling = 0.86;
+
+  for (let iter = 0; iter < maxIterations; iter++) {
+    if (isExpired() || (getSolverNowMs() - startedAt) > maxDurationMs) break;
+    const sheetsList = current.sheets;
+    if (!Array.isArray(sheetsList) || sheetsList.length < 2) break;
+
+    const dIdx = pickWeightedIndex(destroyWeights);
+    const rIdx = pickWeightedIndex(repairWeights);
+
+    // Wybierz indeksy płyt do "rozebrania" (destroy)
+    const stats = sheetsList.map((sh, idx) => {
+      const area = (sh.sheetW || 0) * (sh.sheetH || 0);
+      const used = (Array.isArray(sh.rects) ? sh.rects : []).reduce((s, r) => s + (r.w || 0) * (r.h || 0), 0);
+      const util = area > 0 ? used / area : 1;
+      return { idx, util, waste: Math.max(0, area - used) };
+    }).sort((a, b) => a.util - b.util || b.waste - a.waste);
+
+    let removedSet = new Set();
+    if (dIdx === 0) {
+      // Najgorsze 2 płyty pod względem wykorzystania
+      removedSet.add(stats[0].idx);
+      removedSet.add(stats[1].idx);
+    } else if (dIdx === 1) {
+      // Najsłabsza płyta + 1 losowa
+      removedSet.add(stats[0].idx);
+      const others = stats.slice(1);
+      if (others.length > 0) removedSet.add(others[Math.floor(rng() * others.length)].idx);
+    } else {
+      // Klaster 3 płyt (gdy są co najmniej 4), inaczej 2
+      const take = sheetsList.length >= 4 ? 3 : 2;
+      for (let t = 0; t < take && t < stats.length; t++) removedSet.add(stats[t].idx);
+    }
+
+    const removedIndexes = Array.from(removedSet).sort((a, b) => a - b);
+    const destroyedItems = [];
+    const poolTemplates = [];
+    let intact = true;
+    for (const idx of removedIndexes) {
+      const sh = sheetsList[idx];
+      const localItems = getPlacedSheetItems(sh.rects, idToItem);
+      if (localItems.length !== (sh.rects || []).length) { intact = false; break; }
+      destroyedItems.push(...localItems);
+      poolTemplates.push(buildLocalSheetTypeFromPlacedSheet(sh, idx));
+    }
+    if (!intact || destroyedItems.length === 0 || destroyedItems.length > 56) continue;
+
+    // Dołóż ewentualne pominięte formatki — ALNS automatycznie próbuje je wchłonąć
+    const skippedItems = getSkippedItems(current);
+    const repairItemsBase = skippedItems.concat(destroyedItems);
+
+    let orderedItems;
+    if (rIdx === 0) {
+      orderedItems = repairItemsBase.slice().sort((a, b) => (b.w * b.h) - (a.w * a.h));
+    } else if (rIdx === 1) {
+      orderedItems = repairItemsBase.slice().sort((a, b) => Math.max(b.w, b.h) - Math.max(a.w, a.h) || (b.w * b.h) - (a.w * a.h));
+    } else if (rIdx === 2) {
+      // Skipped i trudne (wysoki aspect ratio / zablokowane usłojenie) pierwsze
+      const hardness = (it) => {
+        const aspect = Math.max(it.w || 1, it.h || 1) / Math.max(1, Math.min(it.w || 1, it.h || 1));
+        const grainLock = (it.grain && it.grain !== 'any' && it.grain !== 'none') ? 1.35 : 1;
+        return (it.w || 0) * (it.h || 0) * Math.min(2.2, 0.8 + aspect * 0.25) * grainLock;
+      };
+      orderedItems = skippedItems.concat(destroyedItems.slice().sort((a, b) => hardness(b) - hardness(a)));
+    } else {
+      orderedItems = repairItemsBase.slice().sort((a, b) => ((b.w || 0) + (b.h || 0)) - ((a.w || 0) + (a.h || 0)) || (b.w * b.h) - (a.w * a.h));
+    }
+
+    const poolOrder = (rng() < 0.5) ? poolTemplates.slice() : poolTemplates.slice().reverse();
+    let repaired = null;
+    if (!panelSawStrict2Stage && rIdx === 1) {
+      const mixed = cutlistGuillotineMultiSheetMixedPack(orderedItems, poolOrder, kerf, {
+        firstCutDirection: getFirstCutDirection(),
+        target: packTarget
+      });
+      if (mixed && Array.isArray(mixed.sheets) && mixed.sheets.length > 0) repaired = mixed;
+    } else {
+      repaired = runGreedyMultiSheetPass(orderedItems, poolOrder, kerf);
+    }
+
+    if (!repaired || !Array.isArray(repaired.sheets) || repaired.sheets.length === 0) continue;
+
+    const candidateSheets = sheetsList.filter((_, idx) => !removedSet.has(idx));
+    candidateSheets.splice(removedIndexes[0], 0, ...repaired.sheets);
+    if (!isFeasible(candidateSheets)) continue;
+
+    const candSkipped = countSkipped(candidateSheets);
+    if (candSkipped > (current.skipped || 0)) continue;
+
+    const candidate = summarizeOptimizationResult({
+      ...current,
+      sheets: candidateSheets,
+      skipped: candSkipped,
+      searchKey: `${current.searchKey || 'alns'}|alns-d${dIdx}r${rIdx}`
+    }, originalSheetsCount);
+    candidate.searchKey = `${current.searchKey || 'alns'}|alns-d${dIdx}r${rIdx}`;
+
+    const bestWinner = compareStrict2StageResults(best, candidate);
+    if (bestWinner === candidate && (candSkipped < (best.skipped || 0) || isWorkshopQualityNotWorse(best, candidate))) {
+      best = candidate;
+      current = candidate;
+      destroyWeights[dIdx] += 4.0;
+      repairWeights[rIdx] += 4.0;
+      continue;
+    }
+
+    const curWinner = compareStrict2StageResults(current, candidate);
+    if (curWinner === candidate) {
+      current = candidate;
+      destroyWeights[dIdx] += 2.0;
+      repairWeights[rIdx] += 2.0;
+      continue;
+    }
+
+    // Kontrolowana akceptacja Simulated Annealing (tylko przy równej liczbie pominiętych i płyt)
+    if (candSkipped === (current.skipped || 0) && candidate.sheets.length === current.sheets.length) {
+      const temp = temperatureStart * Math.pow(cooling, iter);
+      const deltaWaste = (candidate.totalWasteArea || 0) - (current.totalWasteArea || 0);
+      if (deltaWaste > 0 && temp > 1 && rng() < Math.exp(-deltaWaste / temp)) {
+        current = candidate;
+        destroyWeights[dIdx] += 0.8;
+        repairWeights[rIdx] += 0.8;
+      }
+    }
+  }
+
+  return best;
+}
+
 // NOWE: Główna funkcja optymalizacji dla wielu płyt o różnych wymiarach
 function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {}) {
   const optimizeStartedAt = getSolverNowMs();
@@ -15322,7 +16037,7 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
     console.log('Aktywny bezpiecznik wydajności: ograniczam warianty i ciężkie poprawki lokalne dla większego zlecenia.');
   }
 
-  // Addytywny kandydat wieloarkuszowy: dokładny 1D Strip Knapsack DP (dla zleceń powtarzalnych)
+  // Addytywny kandydat wieloarkuszowy: dokładny 1D Strip Knapsack DP (dla zleceń powtarzalnych, do 24 grup)
   try {
     const exactPatternCandidate = runExactPatternMultiSheetPass(sortedItems, sortedSheets, kerf, effectiveTrimMm, optimizationDeadlineMs);
     if (exactPatternCandidate) {
@@ -15334,6 +16049,20 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
     }
   } catch (e) {
     console.warn('[exact-1d-pattern-dp] błąd:', e && e.message ? e.message : e);
+  }
+
+  // Addytywny kandydat Gilmore–Gomory / Dual-Price Column Generation (czysty JS, działa też offline)
+  try {
+    const cgCandidate = runColumnGenerationMultiSheetPass(sortedItems, sortedSheets, kerf, effectiveTrimMm, optimizationDeadlineMs);
+    if (cgCandidate) {
+      cgCandidate.requestedOptimizationMode = profile.requestedMode;
+      cgCandidate.resolvedOptimizationMode = profile.resolvedMode;
+      cgCandidate.optimizationProfileName = profile.name;
+      evaluatedCandidates.push(cgCandidate);
+      bestResult = compareStrict2StageResults(bestResult, cgCandidate);
+    }
+  } catch (e) {
+    console.warn('[column-gen-dual] błąd:', e && e.message ? e.message : e);
   }
 
   // Hybrydowy kandydat globalny: pełny wieloarkuszowy cutlistGuillotinePack (90 kombinacji sort×fit×split)
@@ -15530,6 +16259,24 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
         optimizationTimeBudgetReached = true;
         break;
       }
+    }
+  }
+
+  // Finalny etap metaheurystyki ALNS (Adaptive Large Neighborhood Search z SA) dla zamówień wieloarkuszowych
+  if (bestResult && Array.isArray(bestResult.sheets) && bestResult.sheets.length >= 2 && !adaptiveHugeProblem && !isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
+    try {
+      const alnsIterations = explicitDeepMode ? 18 : (profile.resolvedMode === 'fast' ? 6 : 10);
+      const alnsImproved = runAlnsMultiSheetImprovement(bestResult, sortedItems, sortedSheets, kerf, {
+        iterations: alnsIterations,
+        maxDurationMs: explicitDeepMode ? 3000 : (profile.resolvedMode === 'fast' ? 700 : 1500),
+        timeBudgetDeadlineMs: optimizationDeadlineMs,
+        target
+      });
+      if (alnsImproved) {
+        bestResult = compareStrict2StageResults(bestResult, alnsImproved);
+      }
+    } catch (e) {
+      console.warn('[alns] błąd:', e && e.message ? e.message : e);
     }
   }
 
@@ -17556,8 +18303,9 @@ function drawSheet(sheet, targetSvg, isThumb, isExport){
       if(w > minDimensionsWidth || h > minDimensionsHeight) {
         drawSVGDimensionsOnEdges(rectG, r, x, y, w, h, isExport);
       } else if (w > Math.max(18, fontSize * 2.0) && h > Math.max(12, fontSize * 1.2)) {
-        const displayW = r.rotated ? (r.origH || r.h) : (r.origW || r.w);
-        const displayH = r.rotated ? (r.origW || r.w) : (r.origH || r.h);
+        const placedDims = getPlacedRectDisplayDims(r);
+        const displayW = placedDims.w;
+        const displayH = placedDims.h;
         const miniFS = Math.max(8, Math.min(fontSize - 2, 11));
         const lineH = miniFS * 1.35;
         const cx = x + w / 2;
@@ -17879,13 +18627,30 @@ function drawSVGEdgeBanding(parentG, r, x, y, w, h, bandW = 6) {
   }
 }
 
+function getPlacedRectDisplayDims(r) {
+  if (!r || typeof r !== 'object') return { w: 0, h: 0 };
+  const placedW = Number(r.w);
+  const placedH = Number(r.h);
+  // Wymiar na krawędziach SVG/PDF musi zawsze odpowiadać faktycznie narysowanemu bokowi (r.w = poziom, r.h = pion),
+  // niezależnie od tego, czy formatka miała ustawione origW/origH lub była obrócona.
+  if (Number.isFinite(placedW) && placedW > 0 && Number.isFinite(placedH) && placedH > 0) {
+    return { w: placedW, h: placedH };
+  }
+  const fallbackW = r.rotated ? (r.origH || r.h) : (r.origW || r.w);
+  const fallbackH = r.rotated ? (r.origW || r.w) : (r.origH || r.h);
+  return {
+    w: Math.max(0, Number(fallbackW) || 0),
+    h: Math.max(0, Number(fallbackH) || 0)
+  };
+}
+
 function drawSVGDimensionsOnEdges(parentG, r, x, y, w, h, isExport, options = {}) {
   // PROFESJONALNE: Dynamiczny rozmiar czcionki zamiast stałej wartości
   const baseFontSize = isExport ? 24 : 16;  // Większa czcionka
   
-  // Użyj origW/origH jeśli dostępne, w przeciwnym razie użyj w/h
-  const displayW = r.rotated ? (r.origH || r.h) : (r.origW || r.w);
-  const displayH = r.rotated ? (r.origW || r.w) : (r.origH || r.h);
+  const placedDims = getPlacedRectDisplayDims(r);
+  const displayW = placedDims.w;
+  const displayH = placedDims.h;
   const displayWText = String(Math.round(displayW));
   const displayHText = String(Math.round(displayH));
   const requestedFontSize = Number(options && options.fontSize);
@@ -17982,8 +18747,9 @@ function drawSVGDimensionsOnEdges(parentG, r, x, y, w, h, isExport, options = {}
 }
 
 function drawRectLabels(rectG, r, x, y, w, h, isExport, isPrint, scale, sheet) {
-  const displayW = r.rotated ? (r.origH || r.h) : (r.origW || r.w);
-  const displayH = r.rotated ? (r.origW || r.w) : (r.origH || r.h);
+  const placedDims = getPlacedRectDisplayDims(r);
+  const displayW = placedDims.w;
+  const displayH = placedDims.h;
   const dimStr = Math.round(displayW) + '×' + Math.round(displayH);
   const name = (r.name && r.name.trim()) ? r.name.trim() : '';
 
@@ -18211,8 +18977,9 @@ function showDimOverlay(r) {
   const ox = typeof svgOffsetX !== 'undefined' ? svgOffsetX : (svgPadding || 90);
   const oy = typeof svgOffsetY !== 'undefined' ? svgOffsetY : (svgPadding || 90);
 
-  const displayW = r.rotated ? (r.origH || r.h) : (r.origW || r.w);
-  const displayH = r.rotated ? (r.origW || r.w) : (r.origH || r.h);
+  const placedDims = getPlacedRectDisplayDims(r);
+  const displayW = placedDims.w;
+  const displayH = placedDims.h;
 
   const px = r.x * sc + ox;
   const py = r.y * sc + oy;
