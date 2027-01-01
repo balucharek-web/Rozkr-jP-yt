@@ -4287,11 +4287,10 @@ function findVerticalFirstCandidate(items, sheetH, sheetGrainDir) {
       return item;
     }
 
-    // Wariant 2: jeśli formatka NIE ma usłojenia (lub jej grain pozwala na obrót),
+    // Wariant 2: jeśli usłojenie płyty jest wyłączone lub formatka pozwala na obrót,
     // sprawdź alternatywną orientację — być może dłuższy bok zmieści się jako
-    // pionowy pas. Bez tego np. 1739×285 (poziomo) jest pomijane jako kandydat
-    // chociaż ułożone pionowo (285 szer × 1739 wys) idealnie pasuje do płyty 2070.
-    const allowRotation = !item.grain || item.grain === 'none' || item.grain === 'any';
+    // pionowy pas.
+    const allowRotation = !sheetGrainEnabled || !item.grain || item.grain === 'none' || item.grain === 'any';
     if (allowRotation) {
       const altH = dims.w;
       if (altH <= sheetH + 0.1 && altH > minHeightThreshold) {
@@ -12763,23 +12762,37 @@ function findItemsForWaste(rects, wastes, kerf) {
   return candidates.slice(0, 2); // Maks 2 na iterację
 }
 
+function getPlacedRectWasteOrientations(rect) {
+  const grain = (rect && rect.grain) || 'any';
+  const isRotatedNow = !!(rect && rect.rotated);
+  if (!sheetGrainEnabled || grain === 'any' || grain === 'none') {
+    if (rect.w === rect.h) {
+      return [{ w: rect.w, h: rect.h, rotated: isRotatedNow, name: 'oryginalna' }];
+    }
+    return [
+      { w: rect.w, h: rect.h, rotated: isRotatedNow, name: 'oryginalna' },
+      { w: rect.h, h: rect.w, rotated: !isRotatedNow, name: 'obrócona' }
+    ];
+  }
+  // Formatka z wymuszonym usłojeniem: przelicz od kanonicznego origW/origH, żeby nie obrócić jej drugi raz
+  if (typeof rect.origW === 'number' && rect.origW > 0 && typeof rect.origH === 'number' && rect.origH > 0) {
+    const dims = getItemPlacementDims({ w: rect.origW, h: rect.origH, grain }, sheetGrainDirection);
+    return [{ w: dims.w, h: dims.h, rotated: !!dims.rotated, name: 'wg usłojenia' }];
+  }
+  if (isRotatedNow) {
+    return [{ w: rect.w, h: rect.h, rotated: true, name: 'wg usłojenia' }];
+  }
+  const dims = getItemPlacementDims(rect, sheetGrainDirection);
+  return [{ w: dims.w, h: dims.h, rotated: !!dims.rotated, name: 'wg usłojenia' }];
+}
+
 function canFitInWaste(rect, waste, kerf) {
   console.log(`Sprawdzam czy ${rect.w}x${rect.h} zmieści się w odpadzie ${waste.w}x${waste.h}`);
-  
-  // Sprawdź obie orientacje
-  const orientations = [];
-  
-  const grain = rect.grain || 'any';
-  if (!sheetGrainEnabled || grain === 'any' || grain === 'none') {
-    orientations.push(
-      {w: rect.w, h: rect.h, name: 'oryginalna'},
-      {w: rect.h, h: rect.w, name: 'obrócona'}
-    );
+  const orientations = getPlacedRectWasteOrientations(rect);
+  if (orientations.length > 1) {
     console.log(`Usłojenie wyłączone/obojętne - sprawdzam 2 orientacje`);
   } else {
-    const dims = getItemPlacementDims(rect, sheetGrainDirection);
-    orientations.push({w: dims.w, h: dims.h, name: 'wg usłojenia'});
-    console.log(`Usłojenie aktywne - sprawdzam 1 orientację: ${dims.w}x${dims.h}`);
+    console.log(`Usłojenie aktywne - sprawdzam 1 orientację: ${orientations[0].w}x${orientations[0].h}`);
   }
   
   for (const orient of orientations) {
@@ -12819,24 +12832,7 @@ function moveItemToWaste(sourceSheet, targetSheet, candidate, kerf) {
   
   console.log(`Przenoszenie formatki ${rect.w}x${rect.h} (rotated: ${rect.rotated}) do odpadu ${waste.w}x${waste.h}`);
   
-  // Sprawdź obie orientacje
-  const orientations = [];
-  
-  const grain = rect.grain || 'any';
-  if (!sheetGrainEnabled || grain === 'any' || grain === 'none') {
-    // Dla kwadratowych formatek nie obracaj - zostaw oryginalne wymiary
-    if (rect.w === rect.h) {
-      orientations.push({w: rect.w, h: rect.h, rotated: rect.rotated});
-    } else {
-      orientations.push(
-        {w: rect.w, h: rect.h, rotated: false},
-        {w: rect.h, h: rect.w, rotated: true}
-      );
-    }
-  } else {
-    const dims = getItemPlacementDims(rect, sheetGrainDirection);
-    orientations.push({w: dims.w, h: dims.h, rotated: dims.rotated});
-  }
+  const orientations = getPlacedRectWasteOrientations(rect);
   
   for (const orient of orientations) {
     if (orient.w <= waste.w + 0.1 && orient.h <= waste.h + 0.1) {

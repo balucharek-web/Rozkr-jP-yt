@@ -1459,4 +1459,93 @@ test('punkt 4: Two-Phase Simplex LP spełnia silną dualność, a LP Column Gene
   assert.ok(cgRes.lpLowerBoundSheets >= 1);
 });
 
+test('regresja usłojenia: findVerticalFirstCandidate pozwala na obrót gdy sheetGrainEnabled=false mimo etykiety grain=horizontal', () => {
+  const ctxOff = loadEngineSandbox({
+    sheetGrainEnabled: false,
+    sheetGrainDirection: 'horizontal',
+  });
+  vm.runInContext(
+    [
+      extractFunction(ENGINE_SOURCE, 'shouldRotateForGrain'),
+      extractFunction(ENGINE_SOURCE, 'getItemPlacementDims'),
+      extractFunction(ENGINE_SOURCE, 'findVerticalFirstCandidate'),
+    ].join('\n\n'),
+    ctxOff,
+  );
+  // Formatka 1739x285 z domyślną etykietą grain='horizontal' przy wyłączonym usłojeniu płyty
+  // powinna zostać dopuszczona po obrocie (altH=1739 <= 2070 && > 2070*0.45)
+  const item = { id: 'long1', w: 1739, h: 285, grain: 'horizontal' };
+  assert.equal(ctxOff.findVerticalFirstCandidate([item], 2070, 'horizontal'), item);
+
+  // Przy WŁĄCZONYM usłojeniu poziomym płyty ta sama formatka nie może być obrócona pionowo
+  const ctxOn = loadEngineSandbox({
+    sheetGrainEnabled: true,
+    sheetGrainDirection: 'horizontal',
+  });
+  vm.runInContext(
+    [
+      extractFunction(ENGINE_SOURCE, 'shouldRotateForGrain'),
+      extractFunction(ENGINE_SOURCE, 'getItemPlacementDims'),
+      extractFunction(ENGINE_SOURCE, 'findVerticalFirstCandidate'),
+    ].join('\n\n'),
+    ctxOn,
+  );
+  assert.equal(ctxOn.findVerticalFirstCandidate([item], 2070, 'horizontal'), null);
+});
+
+test('regresja usłojenia: getPlacedRectWasteOrientations i canFitInWaste nie obracają drugi raz już ułożonej formatki', () => {
+  const ctx = loadEngineSandbox({
+    sheetGrainEnabled: true,
+    sheetGrainDirection: 'horizontal',
+  });
+  vm.runInContext(
+    [
+      extractFunction(ENGINE_SOURCE, 'shouldRotateForGrain'),
+      extractFunction(ENGINE_SOURCE, 'getItemPlacementDims'),
+      extractFunction(ENGINE_SOURCE, 'getPlacedRectWasteOrientations'),
+      extractFunction(ENGINE_SOURCE, 'canFitInWaste'),
+    ].join('\n\n'),
+    ctx,
+  );
+
+  // Formatka pierwotnie 700x300 (vertical) została już jednokrotnie obrócona do 300x700 na płycie horizontal
+  const placedWithOrig = { id: 'v1', w: 300, h: 700, origW: 700, origH: 300, grain: 'vertical', rotated: true };
+  const orientsOrig = ctx.getPlacedRectWasteOrientations(placedWithOrig);
+  assert.equal(orientsOrig.length, 1);
+  assert.equal(orientsOrig[0].w, 300);
+  assert.equal(orientsOrig[0].h, 700);
+  assert.equal(orientsOrig[0].rotated, true);
+  assert.equal(ctx.canFitInWaste(placedWithOrig, { w: 320, h: 750 }, 3), true);
+  assert.equal(ctx.canFitInWaste(placedWithOrig, { w: 750, h: 320 }, 3), false);
+
+  // Przypadek bez origW/origH, ale z rotated=true — również nie może się obrócić z powrotem do 700x300
+  const placedNoOrig = { id: 'v2', w: 300, h: 700, grain: 'vertical', rotated: true };
+  const orientsNoOrig = ctx.getPlacedRectWasteOrientations(placedNoOrig);
+  assert.equal(orientsNoOrig.length, 1);
+  assert.equal(orientsNoOrig[0].w, 300);
+  assert.equal(orientsNoOrig[0].h, 700);
+  assert.equal(orientsNoOrig[0].rotated, true);
+  assert.equal(ctx.canFitInWaste(placedNoOrig, { w: 320, h: 750 }, 3), true);
+  assert.equal(ctx.canFitInWaste(placedNoOrig, { w: 750, h: 320 }, 3), false);
+
+  // Gdy usłojenie płyty wyłączone, druga orientacja poprawnie odwraca flagę rotated
+  const ctxOff = loadEngineSandbox({
+    sheetGrainEnabled: false,
+    sheetGrainDirection: 'horizontal',
+  });
+  vm.runInContext(
+    [
+      extractFunction(ENGINE_SOURCE, 'shouldRotateForGrain'),
+      extractFunction(ENGINE_SOURCE, 'getItemPlacementDims'),
+      extractFunction(ENGINE_SOURCE, 'getPlacedRectWasteOrientations'),
+    ].join('\n\n'),
+    ctxOff,
+  );
+  const freeOrients = ctxOff.getPlacedRectWasteOrientations({ id: 'f1', w: 300, h: 700, grain: 'horizontal', rotated: true });
+  assert.equal(freeOrients.length, 2);
+  assert.equal(freeOrients[0].rotated, true);
+  assert.equal(freeOrients[1].rotated, false);
+});
+
+
 
