@@ -1958,7 +1958,126 @@ test('computeSolutionEconomicCost i analyzeStackCuttingPlan poprawnie liczą kos
   assert.equal(stack.estimatedCutSavingsPct, 60);
 });
 
+test('regresja 31 szt. (2800×2070, trim=10, kerf=3): wszystkie 4 cele dają spójny układ bez mieszania orientacji i rozbijania rodzin', () => {
+  const ctx = loadFullEngineForAlgoTests();
+  const buildJob = () => {
+    const defs = [
+      { w: 510, h: 60, q: 10, name: '510x60' },
+      { w: 350, h: 80, q: 9, name: '350x80' },
+      { w: 550, h: 550, q: 1, name: 'Listwa 58' },
+      { w: 240, h: 230, q: 4, name: '240x230' },
+      { w: 780, h: 460, q: 4, name: 'Front 93' },
+      { w: 990, h: 460, q: 3, name: 'Wypelnienie 1' },
+    ];
+    const items = [];
+    let id = 1;
+    for (const d of defs) {
+      for (let i = 0; i < d.q; i++) {
+        items.push({ id: `it_${id++}`, w: d.w, h: d.h, origW: d.w, origH: d.h, name: d.name, grain: 'any', edges: {} });
+      }
+    }
+    return items;
+  };
+  const sheets = [
+    { id: 's1', w: 2800, h: 2070, qty: 1, name: 'Plyta 1', type: 'main' },
+    { id: 's2', w: 2800, h: 2070, qty: 1, name: 'Plyta 2', type: 'main' },
+  ];
 
+  for (const target of ['waste', 'sheets', 'remnants', 'production']) {
+    for (const strict of [true, false]) {
+      vm.runInContext(`
+        sheetTrimMm = 10;
+        sheetTrimPerEdge = { l: 10, r: 10, t: 10, b: 10 };
+        sheetGrainEnabled = false;
+        sheetGrainDirection = 'horizontal';
+        panelSawStrict2Stage = ${strict};
+        optimizationTarget = '${target}';
+      `, ctx);
+      const res = ctx.optimizeForMultipleSheets(buildJob(), sheets, 3, { silent: true });
+      const coh = ctx.computeResultFamilyCohesionMetrics(res);
+      assert.equal(res.sheets.length, 1, `${target} strict=${strict}: powinno zmieścić się na 1 płycie`);
+      assert.equal(res.skipped, 0, `${target} strict=${strict}: brak pominiętych formatek`);
+      assert.equal(coh.orientationSplits, 0, `${target} strict=${strict}: zero mieszania orientacji rodzin`);
+      assert.equal(coh.familyBandSplits, 0, `${target} strict=${strict}: zero rozbijania rodzin między strefy`);
+      assert.ok(coh.wasteCount <= 9, `${target} strict=${strict}: spodziewane <= 9 odpadów, otrzymano ${coh.wasteCount}`);
+      const feasErrs = res.sheets.reduce(
+        (sum, sh) => sum + ctx.validateSheetPhysicalFeasibility(sh, 3, { requireGuillotinePlan: true }).length,
+        0,
+      );
+      assert.equal(feasErrs, 0, `${target} strict=${strict}: brak błędów fizycznych/gilotyny`);
+    }
+  }
+});
 
+test('familyGroupedStripPack respektuje włączone usłojenie płyt i nie obraca formatek wbrew słojowi', () => {
+  const ctx = loadFullEngineForAlgoTests();
+  vm.runInContext(`
+    sheetTrimMm = 10;
+    sheetTrimPerEdge = { l: 10, r: 10, t: 10, b: 10 };
+    sheetGrainEnabled = true;
+    sheetGrainDirection = 'horizontal';
+  `, ctx);
+  const items = [
+    { id: 'g1', w: 990, h: 460, origW: 990, origH: 460, name: 'Front A', grain: 'horizontal', edges: {} },
+    { id: 'g2', w: 990, h: 460, origW: 990, origH: 460, name: 'Front A', grain: 'horizontal', edges: {} },
+    { id: 'g3', w: 780, h: 460, origW: 780, origH: 460, name: 'Front B', grain: 'horizontal', edges: {} },
+    { id: 'g4', w: 510, h: 60, origW: 510, origH: 60, name: 'Listwa', grain: 'vertical', edges: {} },
+    { id: 'g5', w: 510, h: 60, origW: 510, origH: 60, name: 'Listwa', grain: 'vertical', edges: {} },
+  ];
+  const res = ctx.familyGroupedStripPack(items, 2800, 2070, 3, 'both', 2, { target: 'waste' });
+  assert.equal(res.skipped, 0);
+  assert.equal(res.sheets.length, 1);
+  const sh = res.sheets[0];
+  assert.equal(ctx.validateSheetPhysicalFeasibility(sh, 3, { requireGuillotinePlan: true }).length, 0);
+  for (const r of sh.rects) {
+    if (r.grain === 'horizontal') {
+      assert.equal(r.rotated, false, `Formatka ${r.id} z usłojeniem horizontal nie może być obrócona`);
+    } else if (r.grain === 'vertical') {
+      assert.equal(r.rotated, true, `Formatka ${r.id} z usłojeniem vertical musi być obrócona do słojów horizontal`);
+    }
+  }
+});
 
+test('addWasteLabel zmniejsza czcionkę lub ukrywa etykietę, aby nigdy nie wychodziła poza wąski odpad', () => {
+  const ctx = loadEngineSandbox({ clamp: (v, lo, hi) => Math.max(lo, Math.min(hi, v)) });
+  vm.runInContext(extractFunction(ENGINE_SOURCE, 'addWasteLabel'), ctx);
 
+  const makeMockG = () => {
+    const children = [];
+    return {
+      children,
+      setAttribute() {},
+      appendChild(child) { children.push(child); },
+    };
+  };
+  ctx.document = {
+    createElementNS() {
+      const attrs = {};
+      return {
+        attrs,
+        textContent: '',
+        setAttribute(k, v) { attrs[k] = v; },
+      };
+    },
+  };
+
+  // Bardzo mały odpad: etykieta musi zostać pominięta (nie nachodzi na sąsiadów)
+  const tinyG = makeMockG();
+  ctx.addWasteLabel(tinyG, { x: 0, y: 0, w: 30, h: 30 }, 0.15, 11);
+  assert.equal(tinyG.children.length, 0);
+
+  // Wąski, ale wysoki odpad: etykieta mieści się po obrocie -90° z dopasowaną czcionką
+  const tallG = makeMockG();
+  ctx.addWasteLabel(tallG, { x: 0, y: 0, w: 200, h: 900 }, 0.15, 11);
+  assert.equal(tallG.children.length, 1);
+  assert.ok(String(tallG.children[0].attrs.transform || '').includes('rotate(-90'));
+  assert.ok(Number(tallG.children[0].attrs['font-size']) >= 6.5);
+  assert.ok(Number(tallG.children[0].attrs['font-size']) <= 11);
+
+  // Duży odpad: pełna czytelna etykieta poziomo
+  const bigG = makeMockG();
+  ctx.addWasteLabel(bigG, { x: 0, y: 0, w: 1200, h: 400 }, 0.15, 11);
+  assert.equal(bigG.children.length, 1);
+  assert.equal(bigG.children[0].attrs.transform, undefined);
+  assert.equal(bigG.children[0].attrs['font-size'], 11);
+});

@@ -443,9 +443,9 @@ export function CuttingWorkspace({
                   </div>
                 </div>
               </div>
-              <div className="canvas-hint" id="canvasHint" style={{ display: 'none' }}>
-                Przeciągnij formatkę | Kliknij dwukrotnie aby obrócić (tylko bez usłojenia)
-              </div>
+            </div>
+            <div className="canvas-hint" id="canvasHint" style={{ display: 'none' }}>
+              Przeciągnij formatkę | Kliknij dwukrotnie aby obrócić (tylko bez usłojenia)
             </div>
 
             <div className="preview-actions-grid">

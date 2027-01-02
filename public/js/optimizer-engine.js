@@ -6362,17 +6362,17 @@ function computePanelSawLayoutMetrics(sheets) {
 
 function computeWasteAreaFromWastes(wastes) {
   if (!Array.isArray(wastes)) return 0;
-  return wastes.reduce((sum, w) => sum + (w.w * w.h), 0);
+  return wastes.reduce((sum, w) => sum + ((w && w.isTrimBorder) ? 0 : (w.w * w.h)), 0);
 }
 
 function computeScrapAreaFromWastes(wastes) {
   if (!Array.isArray(wastes)) return 0;
-  return wastes.reduce((sum, w) => sum + ((w && w.type === 'usable') ? 0 : (w.w * w.h)), 0);
+  return wastes.reduce((sum, w) => sum + ((w && (w.isTrimBorder || w.type === 'usable')) ? 0 : (w.w * w.h)), 0);
 }
 
 function computeUsableAreaFromWastes(wastes) {
   if (!Array.isArray(wastes)) return 0;
-  return wastes.reduce((sum, w) => sum + ((w && w.type === 'usable') ? (w.w * w.h) : 0), 0);
+  return wastes.reduce((sum, w) => sum + ((w && !w.isTrimBorder && w.type === 'usable') ? (w.w * w.h) : 0), 0);
 }
 
 function computeWasteFragmentationPenalty(wastes) {
@@ -6560,11 +6560,13 @@ function computeStrict2StageWastes(strict2Stage, originX, originY, usableSw, usa
   const wastes = [];
   const EPS = typeof DIM_EPS === 'number' ? DIM_EPS : 0.05;
   const k = Math.max(0, Number(kerf) || 0);
-  const pushWaste = (x, y, w, h) => {
+  const pushWaste = (x, y, w, h, isTrimBorder = false) => {
     const rw = roundDim(clamp0Dim(w));
     const rh = roundDim(clamp0Dim(h));
     if (rw > EPS && rh > EPS) {
-      wastes.push({ x: roundDim(x), y: roundDim(y), w: rw, h: rh, type: 'scrap' });
+      wastes.push(isTrimBorder
+        ? { x: roundDim(x), y: roundDim(y), w: rw, h: rh, type: 'scrap', isTrimBorder: true }
+        : { x: roundDim(x), y: roundDim(y), w: rw, h: rh, type: 'scrap' });
     }
   };
 
@@ -6756,10 +6758,10 @@ function computeStrict2StageWastes(strict2Stage, originX, originY, usableSw, usa
   }
 
   if (trim > EPS) {
-    pushWaste(0, 0, sw, originY);
-    pushWaste(0, sh - originY, sw, originY);
-    pushWaste(0, originY, originX, sh - 2 * originY);
-    pushWaste(sw - originX, originY, originX, sh - 2 * originY);
+    pushWaste(0, 0, sw, originY, true);
+    pushWaste(0, sh - originY, sw, originY, true);
+    pushWaste(0, originY, originX, sh - 2 * originY, true);
+    pushWaste(sw - originX, originY, originX, sh - 2 * originY, true);
   }
 
   return wastes;
@@ -6854,10 +6856,18 @@ function compareCarpenterPreference(reference, candidate) {
   if (!candidate) return -1;
   const ref = computeCarpenterPreferenceSnapshot(reference);
   const cand = computeCarpenterPreferenceSnapshot(candidate);
+  const refCoh = (typeof computeResultFamilyCohesionMetrics === 'function')
+    ? computeResultFamilyCohesionMetrics(reference)
+    : { orientationSplits: 0, familyBandSplits: 0, wasteCount: 0 };
+  const candCoh = (typeof computeResultFamilyCohesionMetrics === 'function')
+    ? computeResultFamilyCohesionMetrics(candidate)
+    : { orientationSplits: 0, familyBandSplits: 0, wasteCount: 0 };
   const comparisons = [
     [cand.panelSawPenalty - ref.panelSawPenalty, 0.01],
     [cand.nonStrictSheetCount - ref.nonStrictSheetCount, 0.5],
     [ref.strictSheetCount - cand.strictSheetCount, 0.5],
+    [candCoh.orientationSplits - refCoh.orientationSplits, 0.5],
+    [candCoh.familyBandSplits - refCoh.familyBandSplits, 0.5],
     [cand.workshopNegative - ref.workshopNegative, 0.01],
     [ref.workshopPositive - cand.workshopPositive, 0.01],
     [cand.stripMixPenalty - ref.stripMixPenalty, 0.01],
@@ -6879,6 +6889,122 @@ function compareCarpenterPreference(reference, candidate) {
   return 0;
 }
 
+function computeResultFamilyCohesionMetrics(result) {
+  const sheets = (result && Array.isArray(result.sheets)) ? result.sheets : [];
+  if (sheets.length === 0) {
+    return { orientationSplits: 0, familyBandSplits: 0, wasteCount: 0, largestWasteArea: 0 };
+  }
+  const cacheSig = `${sheets.length}|${sheets.reduce((s, sh) => s + ((sh && Array.isArray(sh.rects) ? sh.rects.length : 0)), 0)}|${sheets.reduce((s, sh) => s + ((sh && Array.isArray(sh.wastes) ? sh.wastes.length : 0)), 0)}`;
+  if (result && result._familyCohesionCacheKey === cacheSig && result._familyCohesionCache) {
+    return result._familyCohesionCache;
+  }
+
+  const globalOrientByFam = new Map();
+  let familyBandSplits = 0;
+  let wasteCount = 0;
+  let largestWasteArea = 0;
+
+  const countMergedBands = (intervals) => {
+    if (intervals.length <= 1) return intervals.length;
+    intervals.sort((x, y) => x[0] - y[0]);
+    let bands = 1;
+    let curEnd = intervals[0][1];
+    for (let i = 1; i < intervals.length; i++) {
+      if (intervals[i][0] >= curEnd - 0.5) {
+        bands += 1;
+        curEnd = intervals[i][1];
+      } else if (intervals[i][1] > curEnd) {
+        curEnd = intervals[i][1];
+      }
+    }
+    return bands;
+  };
+
+  for (const sh of sheets) {
+    if (!sh) continue;
+    const wastes = Array.isArray(sh.wastes) ? sh.wastes : [];
+    const shTrim = Math.max(0, Number(sh.trimMm) || 0);
+    const shW = Number(sh.sheetW) || 0;
+    const shH = Number(sh.sheetH) || 0;
+    for (const w of wastes) {
+      if (!w || w.isTrimBorder) continue;
+      if (shTrim > 0.5 && shW > 0 && shH > 0) {
+        const wx = Number(w.x) || 0;
+        const wy = Number(w.y) || 0;
+        const ww0 = Number(w.w) || 0;
+        const wh0 = Number(w.h) || 0;
+        const isBorderStrip =
+          (wy + wh0 <= shTrim + 0.5) ||
+          (wy >= shH - shTrim - 0.5) ||
+          (wx + ww0 <= shTrim + 0.5) ||
+          (wx >= shW - shTrim - 0.5);
+        if (isBorderStrip) continue;
+      }
+      const ww = Number(w.w) || 0;
+      const wh = Number(w.h) || 0;
+      if (ww > 0.5 && wh > 0.5) {
+        wasteCount += 1;
+        const area = ww * wh;
+        if (area > largestWasteArea) largestWasteArea = area;
+      }
+    }
+
+    const rects = Array.isArray(sh.rects) ? sh.rects : [];
+    const perSheetFam = new Map();
+    for (const r of rects) {
+      if (!r) continue;
+      const rw = Number(r.w) || 0;
+      const rh = Number(r.h) || 0;
+      if (rw <= 0 || rh <= 0) continue;
+      const ow = (typeof r.origW === 'number' && r.origW > 0) ? r.origW : rw;
+      const oh = (typeof r.origH === 'number' && r.origH > 0) ? r.origH : rh;
+      const minD = Math.round(Math.min(ow, oh) * 10);
+      const maxD = Math.round(Math.max(ow, oh) * 10);
+      const grainTag = (r.grain && r.grain !== 'any' && r.grain !== 'none') ? r.grain : 'any';
+      const famKey = `${minD}x${maxD}|${grainTag}`;
+      if (minD !== maxD) {
+        const orientKey = `${Math.round(rw * 10)}x${Math.round(rh * 10)}`;
+        if (!globalOrientByFam.has(famKey)) globalOrientByFam.set(famKey, new Set());
+        globalOrientByFam.get(famKey).add(orientKey);
+      }
+      if (!perSheetFam.has(famKey)) {
+        perSheetFam.set(famKey, { xs: [], ys: [] });
+      }
+      const rx = Number(r.x) || 0;
+      const ry = Number(r.y) || 0;
+      const entry = perSheetFam.get(famKey);
+      entry.xs.push([rx, rx + rw]);
+      entry.ys.push([ry, ry + rh]);
+    }
+
+    for (const entry of perSheetFam.values()) {
+      if (entry.xs.length < 2) continue;
+      const hBands = countMergedBands(entry.ys);
+      const vBands = countMergedBands(entry.xs);
+      const bestBands = Math.min(hBands, vBands);
+      if (bestBands > 1) {
+        familyBandSplits += (bestBands - 1);
+      }
+    }
+  }
+
+  let orientationSplits = 0;
+  for (const orientSet of globalOrientByFam.values()) {
+    if (orientSet.size > 1) {
+      orientationSplits += (orientSet.size - 1);
+    }
+  }
+
+  const metrics = { orientationSplits, familyBandSplits, wasteCount, largestWasteArea };
+  if (result && typeof result === 'object') {
+    try {
+      Object.defineProperty(result, '_familyCohesionCacheKey', { value: cacheSig, configurable: true, writable: true });
+      Object.defineProperty(result, '_familyCohesionCache', { value: metrics, configurable: true, writable: true });
+    } catch (_) {}
+  }
+  return metrics;
+}
+
 function compareStrict2StageResults(a, b) {
   if (!a) return b;
   if (!b) return a;
@@ -6889,9 +7015,9 @@ function compareStrict2StageResults(a, b) {
 
   // Panel-saw friendly preference:
   // 1) fewer skipped (dopuszczalność zawsze nadrzędna)
-  // 2) dla trybów stolarskich przy równej liczbie płyt: compareCarpenterPreference
-  // 3) mniej płyt
-  // 4) kryteria specyficzne dla celu (sheets / waste / remnants / production)
+  // 2) mniej płyt
+  // 3) dla trybów stolarskich przy równej liczbie płyt: compareCarpenterPreference
+  // 4) kryteria specyficzne dla celu + spójność rodzin formatek przy remisach
   const target = getOptimizationTarget();
   const wasteA = (typeof a.totalWasteArea === 'number') ? a.totalWasteArea : 0;
   const wasteB = (typeof b.totalWasteArea === 'number') ? b.totalWasteArea : 0;
@@ -6906,14 +7032,18 @@ function compareStrict2StageResults(a, b) {
   }
   if (sheetsB !== sheetsA) return (sheetsB < sheetsA) ? b : a;
 
-  if (target !== 'production') {
-    const familyPriorityA = getSolverFamilyPriority(a);
-    const familyPriorityB = getSolverFamilyPriority(b);
-    // Priorytet rodziny solvera rozstrzyga tylko remisy w łącznym odpadzie (tolerancja 1 cm² = 100 mm²).
-    if (familyPriorityB !== familyPriorityA && Math.abs(wasteB - wasteA) <= 100) {
-      return (familyPriorityB < familyPriorityA) ? b : a;
-    }
-  }
+  const cohA = (typeof computeResultFamilyCohesionMetrics === 'function')
+    ? computeResultFamilyCohesionMetrics(a)
+    : { orientationSplits: 0, familyBandSplits: 0, wasteCount: 0, largestWasteArea: 0 };
+  const cohB = (typeof computeResultFamilyCohesionMetrics === 'function')
+    ? computeResultFamilyCohesionMetrics(b)
+    : { orientationSplits: 0, familyBandSplits: 0, wasteCount: 0, largestWasteArea: 0 };
+  const orientSplitsA = cohA.orientationSplits;
+  const orientSplitsB = cohB.orientationSplits;
+  const bandSplitsA = cohA.familyBandSplits;
+  const bandSplitsB = cohB.familyBandSplits;
+  const wasteCountA = cohA.wasteCount;
+  const wasteCountB = cohB.wasteCount;
 
   const scrapA = (typeof a.totalScrapArea === 'number') ? a.totalScrapArea : (a.totalWasteArea || 0);
   const scrapB = (typeof b.totalScrapArea === 'number') ? b.totalScrapArea : (b.totalWasteArea || 0);
@@ -7028,6 +7158,9 @@ function compareStrict2StageResults(a, b) {
       || preferHigher(closedSheetsA, closedSheetsB, EPS_COUNT)
       || preferLower(scrapA, scrapB, EPS_AREA)
       || preferLower(wasteA, wasteB, EPS_AREA)
+      || preferLower(orientSplitsA, orientSplitsB, EPS_COUNT)
+      || preferLower(bandSplitsA, bandSplitsB, EPS_COUNT)
+      || preferLower(wasteCountA, wasteCountB, EPS_COUNT)
       || preferHigher(largestSingleRemnantAreaA, largestSingleRemnantAreaB, EPS_AREA)
       || preferHigher(remnantA, remnantB, EPS_SCORE)
       || preferLower(fragmentationA, fragmentationB, EPS_SCORE)
@@ -7047,6 +7180,8 @@ function compareStrict2StageResults(a, b) {
 
   if (target === 'production') {
     const targetWinner = preferLower(sheetsA, sheetsB, EPS_COUNT)
+      || preferLower(orientSplitsA, orientSplitsB, EPS_COUNT)
+      || preferLower(bandSplitsA, bandSplitsB, EPS_COUNT)
       || preferLower(panelSawA, panelSawB, EPS_SCORE)
       || preferHigher(strictCountA, strictCountB, EPS_COUNT)
       || preferLower(nonStrictA, nonStrictB, EPS_COUNT)
@@ -7066,6 +7201,7 @@ function compareStrict2StageResults(a, b) {
       || preferHigher(smallEdgeBandA, smallEdgeBandB, EPS_SCORE)
       || preferLower(varietyA, varietyB, EPS_SCORE)
       || preferHigher(seriesA, seriesB, EPS_SCORE)
+      || preferLower(wasteCountA, wasteCountB, EPS_COUNT)
       || preferLower(setupsA, setupsB, EPS_COUNT)
       || preferLower(directionA, directionB, EPS_COUNT)
       || preferLower(stepsA, stepsB, EPS_COUNT)
@@ -7093,6 +7229,9 @@ function compareStrict2StageResults(a, b) {
     const targetWinner = preferLower(sheetsA, sheetsB, EPS_COUNT)
       || preferLower(scrapA, scrapB, EPS_AREA)
       || preferLower(wasteA, wasteB, EPS_AREA)
+      || preferLower(orientSplitsA, orientSplitsB, EPS_COUNT)
+      || preferLower(bandSplitsA, bandSplitsB, EPS_COUNT)
+      || preferLower(wasteCountA, wasteCountB, EPS_COUNT)
       || preferHigher(largestSingleRemnantAreaA, largestSingleRemnantAreaB, EPS_AREA)
       || preferHigher(remnantA, remnantB, EPS_SCORE)
       || preferLower(fragmentationA, fragmentationB, EPS_SCORE)
@@ -7118,8 +7257,11 @@ function compareStrict2StageResults(a, b) {
 
   if (target === 'remnants') {
     const targetWinner = preferLower(sheetsA, sheetsB, EPS_COUNT)
+      || preferLower(orientSplitsA, orientSplitsB, EPS_COUNT)
+      || preferLower(bandSplitsA, bandSplitsB, EPS_COUNT)
       || preferHigher(largestSingleRemnantAreaA, largestSingleRemnantAreaB, EPS_AREA)
       || preferHigher(largestSingleRemnantShortA, largestSingleRemnantShortB, EPS_LEN)
+      || preferLower(wasteCountA, wasteCountB, EPS_COUNT)
       || preferLower(fragmentationA, fragmentationB, EPS_SCORE)
       || preferLower(spreadA, spreadB, EPS_SCORE)
       || preferHigher(remnantA, remnantB, EPS_SCORE)
@@ -7146,6 +7288,9 @@ function compareStrict2StageResults(a, b) {
   }
 
   const fallbackWinner = preferLower(sheetsA, sheetsB, EPS_COUNT)
+    || preferLower(orientSplitsA, orientSplitsB, EPS_COUNT)
+    || preferLower(bandSplitsA, bandSplitsB, EPS_COUNT)
+    || preferLower(wasteCountA, wasteCountB, EPS_COUNT)
     || preferLower(panelSawA, panelSawB, EPS_SCORE)
     || preferHigher(strictCountA, strictCountB, EPS_COUNT)
     || preferLower(nonStrictA, nonStrictB, EPS_COUNT)
@@ -7181,6 +7326,14 @@ function compareStrict2StageResults(a, b) {
     || preferLower(directionA, directionB, EPS_COUNT)
     || preferLower(lenA, lenB, EPS_LEN);
   if (fallbackWinner) return fallbackWinner;
+
+  if (target !== 'production') {
+    const familyPriorityA = getSolverFamilyPriority(a);
+    const familyPriorityB = getSolverFamilyPriority(b);
+    if (familyPriorityB !== familyPriorityA && Math.abs(wasteB - wasteA) <= 100) {
+      return (familyPriorityB < familyPriorityA) ? b : a;
+    }
+  }
 
   const compositeA = computeOptimizationCompositeScore(a);
   const compositeB = computeOptimizationCompositeScore(b);
@@ -8654,7 +8807,11 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
     };
 
     const isRelevantPreparedFamily = (stats) => {
-      return !!stats && stats.count >= 2 && stats.maxArea >= (strictSheetAreaU2 * 0.038);
+      return !!stats && stats.count >= 2 && (
+        stats.maxArea >= (strictSheetAreaU2 * 0.038) ||
+        stats.count >= 3 ||
+        (stats.count * stats.maxArea) >= (strictSheetAreaU2 * 0.02)
+      );
     };
 
     const buildPreparedBandPresenceCounts = (bands, familyTotals = null) => {
@@ -17871,6 +18028,662 @@ function analyzeStackCuttingPlan(sheetsArr, options = {}) {
   };
 }
 
+// Komercyjny packer pasowy z grupowaniem rodzin formatek (strict-2stage):
+// utrzymuje powtarzalne rodziny w jednej orientacji, łączy wymiary dzielące wysokość/szerokość pasa,
+// wpasowuje całe rodziny w bloki rows×cols w wolnych końcówkach pasów i zamyka drobne serie w dedykowanych pasach.
+function familyGroupedStripPack(itemsToPlace, sw, sh, kerf, firstStage = 'horizontal', maxSheets = 1, options = {}) {
+  const validItems = Array.isArray(itemsToPlace) ? itemsToPlace.filter(Boolean) : [];
+  const limitSheets = Math.max(1, Math.floor(Number(maxSheets) || 1));
+  if (validItems.length === 0) return { sheets: [], skipped: 0, firstStage };
+
+  const k = Math.max(0, Number(kerf) || 0);
+  const trim = roundDim(Math.max(0, Number(options.trimMm != null ? options.trimMm : (typeof sheetTrimMm !== 'undefined' ? sheetTrimMm : 0)) || 0));
+  const usableW = roundDim(Math.max(0, (Number(sw) || 0) - 2 * trim));
+  const usableH = roundDim(Math.max(0, (Number(sh) || 0) - 2 * trim));
+  if (usableW <= DIM_EPS || usableH <= DIM_EPS) {
+    return { sheets: [], skipped: validItems.length, firstStage };
+  }
+
+  const SCALE = 100;
+  const toU = (mm) => Math.round((Number(mm) || 0) * SCALE);
+  const fromU = (u) => u / SCALE;
+  const kU = toU(k);
+  const originXU = toU(trim);
+  const originYU = toU(trim);
+  const swU = toU(sw);
+  const usableSwU = toU(usableW);
+  const usableShU = toU(usableH);
+
+  const stageDirs = (firstStage === 'both' || firstStage === 'auto')
+    ? ['horizontal', 'vertical']
+    : [firstStage === 'vertical' ? 'vertical' : 'horizontal'];
+
+  const canRotateItem = (it) => {
+    if (!sheetGrainEnabled) return true;
+    return !it.grain || it.grain === 'any' || it.grain === 'none';
+  };
+
+  const makeFamilyKey = (it) => {
+    const dims = getItemPlacementDims(it, sheetGrainDirection);
+    const canRot = canRotateItem(it);
+    const wKey = Math.round(Math.max(0, Number(dims.w) || 0) * 10);
+    const hKey = Math.round(Math.max(0, Number(dims.h) || 0) * 10);
+    const dimKey = canRot ? `${Math.min(wKey, hKey)}x${Math.max(wKey, hKey)}` : `${wKey}x${hKey}`;
+    const grainKey = (!sheetGrainEnabled || canRot) ? 'any' : String(it.grain || 'none');
+    return `${dimKey}|${grainKey}`;
+  };
+
+  const remainingByFamInitCheck = new Set();
+  for (const it of validItems) remainingByFamInitCheck.add(makeFamilyKey(it));
+  // Przy bardzo dużej liczbie całkowicie unikalnych wymiarów brak powtarzalnych rodzin do grupowania
+  if (validItems.length > 150 && remainingByFamInitCheck.size > Math.max(60, validItems.length * 0.6)) {
+    return { sheets: [], skipped: validItems.length, firstStage };
+  }
+  const deadlineMs = (typeof options.deadlineMs === 'number' && options.deadlineMs > 0) ? options.deadlineMs : 0;
+
+  const getOrientationsForStage = (it, stage, usableAlongU, usableAcrossU) => {
+    const dims = getItemPlacementDims(it, sheetGrainDirection);
+    const canRot = canRotateItem(it);
+    const baseW = Number(dims.w) || 0;
+    const baseH = Number(dims.h) || 0;
+    const baseRot = !!dims.rotated;
+    const raw = [];
+    if (stage === 'horizontal') {
+      raw.push({ alongU: toU(baseW), acrossU: toU(baseH), pwU: toU(baseW), phU: toU(baseH), rotated: baseRot });
+      if (canRot && Math.abs(baseW - baseH) > 0.5) {
+        raw.push({ alongU: toU(baseH), acrossU: toU(baseW), pwU: toU(baseH), phU: toU(baseW), rotated: !baseRot });
+      }
+    } else {
+      raw.push({ alongU: toU(baseH), acrossU: toU(baseW), pwU: toU(baseW), phU: toU(baseH), rotated: baseRot });
+      if (canRot && Math.abs(baseW - baseH) > 0.5) {
+        raw.push({ alongU: toU(baseW), acrossU: toU(baseH), pwU: toU(baseH), phU: toU(baseW), rotated: !baseRot });
+      }
+    }
+    return raw.filter(o => o.alongU > 0 && o.acrossU > 0 && o.alongU <= usableAlongU + 1 && o.acrossU <= usableAcrossU + 1);
+  };
+
+  // Wybór najlepszego podzbioru elementów o wspólnym wymiarze across mieszczącego się w maxAlongU
+  const pickBestAlongSubset = (candidates, maxAlongU) => {
+    // candidates: [{ famKey, item, orient }]
+    if (candidates.length === 0 || maxAlongU <= 0) return [];
+    const totalNeededAll = candidates.reduce((s, c) => s + c.orient.alongU, 0) + Math.max(0, candidates.length - 1) * kU;
+    if (totalNeededAll <= maxAlongU + 1) return candidates.slice();
+
+    // Grupuj po wymiarze alongU, aby uniknąć redundancji i znaleźć dokładne wypełnienie
+    const groupsMap = new Map();
+    for (const c of candidates) {
+      const aU = c.orient.alongU;
+      if (!groupsMap.has(aU)) groupsMap.set(aU, []);
+      groupsMap.get(aU).push(c);
+    }
+    const distinctAlongs = Array.from(groupsMap.keys()).sort((a, b) => b - a);
+
+    // Bounded exact subset search po typach długości (bardzo szybkie, <= 2000 stanów)
+    let bestCombo = null;
+    let bestFillU = -1;
+    let bestCount = Infinity;
+    const cap = maxAlongU + kU; // każda sztuka kosztuje (alongU + kU)
+    const curCounts = new Array(distinctAlongs.length).fill(0);
+    let nodes = 0;
+    const MAX_NODES = 2200;
+
+    const dfs = (idx, usedU, count) => {
+      if (++nodes > MAX_NODES) return;
+      const realUsed = count > 0 ? (usedU - kU) : 0;
+      if (realUsed > bestFillU + 1 || (Math.abs(realUsed - bestFillU) <= 1 && count < bestCount)) {
+        bestFillU = realUsed;
+        bestCount = count;
+        bestCombo = curCounts.slice();
+      }
+      if (idx >= distinctAlongs.length) return;
+      if (maxAlongU - realUsed < 1) return;
+      const stepU = distinctAlongs[idx] + kU;
+      const avail = groupsMap.get(distinctAlongs[idx]).length;
+      const maxTake = Math.min(avail, Math.floor((cap - usedU + 1) / stepU));
+      for (let t = maxTake; t >= 0; t--) {
+        curCounts[idx] = t;
+        dfs(idx + 1, usedU + t * stepU, count + t);
+        if (nodes > MAX_NODES) break;
+      }
+      curCounts[idx] = 0;
+    };
+
+    dfs(0, 0, 0);
+    if (!bestCombo) return [];
+
+    // Wyciągnij wybrane sztuki zachowując spójność rodzin (całe rodziny w pierwszej kolejności)
+    const picked = [];
+    for (let idx = 0; idx < distinctAlongs.length; idx++) {
+      const need = bestCombo[idx];
+      if (need <= 0) continue;
+      const pool = groupsMap.get(distinctAlongs[idx]);
+      // Sortuj tak, aby mniejsze rodziny zużywać w całości
+      const famCounts = new Map();
+      for (const c of pool) famCounts.set(c.famKey, (famCounts.get(c.famKey) || 0) + 1);
+      const sortedPool = pool.slice().sort((a, b) => {
+        const ca = famCounts.get(a.famKey) || 0;
+        const cb = famCounts.get(b.famKey) || 0;
+        if (ca !== cb) return ca - cb;
+        return a.famKey.localeCompare(b.famKey);
+      });
+      for (let i = 0; i < need; i++) picked.push(sortedPool[i]);
+    }
+    // Pogrupuj w obrębie pasa wg famKey i sortuj malejąco wg długości
+    picked.sort((a, b) => a.famKey.localeCompare(b.famKey) || (b.orient.alongU - a.orient.alongU));
+    return picked;
+  };
+
+  // Najlepsze jednolite ułożenie CAŁEJ rodziny w bloku rows×cols
+  const computeWholeFamilyBlock = (count, orient, maxAlongU, maxAcrossU) => {
+    if (count <= 0 || !orient) return null;
+    if (orient.acrossU > maxAcrossU + 1 || orient.alongU > maxAlongU + 1) return null;
+    const maxRows = Math.min(count, Math.floor((maxAcrossU + kU + 1) / (orient.acrossU + kU)));
+    if (maxRows < 1) return null;
+    let best = null;
+    for (let rows = 1; rows <= maxRows; rows++) {
+      const cols = Math.ceil(count / rows);
+      const neededAlongU = cols * orient.alongU + (cols - 1) * kU;
+      if (neededAlongU > maxAlongU + 1) continue;
+      const neededAcrossU = rows * orient.acrossU + (rows - 1) * kU;
+      if (neededAcrossU > maxAcrossU + 1) continue;
+      const wasteSlots = rows * cols - count;
+      const boxArea = neededAlongU * neededAcrossU;
+      const cand = { rows, cols, neededAlongU, neededAcrossU, wasteSlots, boxArea, orient };
+      if (!best) {
+        best = cand;
+      } else if (neededAcrossU + 10 < best.neededAcrossU) {
+        best = cand;
+      } else if (Math.abs(neededAcrossU - best.neededAcrossU) <= 10 && (neededAlongU < best.neededAlongU || (neededAlongU === best.neededAlongU && wasteSlots < best.wasteSlots))) {
+        best = cand;
+      }
+    }
+    return best;
+  };
+
+  // Najlepsze ułożenie rodziny wpasowujące blok w pozostałą kieszeń pasa (preferuje pełne wypełnienie wysokości pasa)
+  const computeTuckFamilyBlock = (count, orients, remAlongU, stripAcrossU, minHeightRatio) => {
+    let best = null;
+    for (const orient of orients) {
+      if (orient.acrossU > stripAcrossU + 1 || orient.alongU > remAlongU + 1) continue;
+      const maxRows = Math.min(count, Math.floor((stripAcrossU + kU + 1) / (orient.acrossU + kU)));
+      for (let rows = maxRows; rows >= 1; rows--) {
+        const cols = Math.ceil(count / rows);
+        const neededAlongU = cols * orient.alongU + (cols - 1) * kU;
+        if (neededAlongU > remAlongU + 1) continue;
+        const neededAcrossU = rows * orient.acrossU + (rows - 1) * kU;
+        const heightRatio = neededAcrossU / Math.max(1, stripAcrossU);
+        if (heightRatio + 0.001 < minHeightRatio) continue;
+        const areaFillRatio = (count * orient.alongU * orient.acrossU) / Math.max(1, neededAlongU * stripAcrossU);
+        const leavesSubStripGap = (neededAcrossU < stripAcrossU - 50);
+        const subStripPenalty = leavesSubStripGap ? (cols - 1) * 8.5 : (cols - 1) * 3.5;
+        const score = areaFillRatio * 100 + heightRatio * 20 - (rows * cols - count) * 4 - subStripPenalty;
+        if (!best || score > best.score) {
+          best = { rows, cols, neededAlongU, neededAcrossU, orient, score, heightRatio };
+        }
+      }
+    }
+    return best;
+  };
+
+  const buildSheetFromStrips = (stripsData, stage) => {
+    const sheet = createSheet(roundDim(sw), roundDim(sh));
+    sheet.rects = [];
+    const strictStrips = [];
+
+    for (const sd of stripsData) {
+      const subStrips = [];
+      let subCursorU = 0;
+      for (const col of sd.cols) {
+        const colRects = [];
+        let inColCursorU = 0;
+        for (const entry of col.items) {
+          const it = entry.item;
+          const o = entry.orient;
+          let xU, yU;
+          if (stage === 'horizontal') {
+            xU = originXU + subCursorU;
+            yU = originYU + sd.startU + inColCursorU;
+          } else {
+            xU = originXU + sd.startU + inColCursorU;
+            yU = originYU + subCursorU;
+          }
+          const rect = {
+            id: it.id,
+            groupId: it.groupId,
+            x: roundDim(fromU(xU)),
+            y: roundDim(fromU(yU)),
+            w: roundDim(fromU(o.pwU)),
+            h: roundDim(fromU(o.phU)),
+            rotated: !!o.rotated,
+            origW: it.w,
+            origH: it.h,
+            grain: it.grain,
+            edges: it.edges,
+            colorIndex: it.colorIndex,
+            name: it.name
+          };
+          sheet.rects.push(rect);
+          colRects.push(rect);
+          inColCursorU += o.acrossU + kU;
+        }
+        subStrips.push({
+          startU: subCursorU,
+          sizeU: col.sizeU,
+          start: roundDim(fromU(subCursorU)),
+          size: roundDim(fromU(col.sizeU)),
+          rects: colRects
+        });
+        subCursorU += col.sizeU + kU;
+      }
+      strictStrips.push({
+        startU: sd.startU,
+        sizeU: sd.sizeU,
+        start: roundDim(fromU(sd.startU)),
+        size: roundDim(fromU(sd.sizeU)),
+        subStrips
+      });
+    }
+
+    sheet.strict2Stage = {
+      firstStage: stage,
+      originX: trim,
+      originY: trim,
+      usableSw: usableW,
+      usableSh: usableH,
+      strips: strictStrips
+    };
+    sheet.kerfMm = k;
+    sheet.trimMm = trim;
+    sheet.strategy = 'family-grouped-strict-2stage';
+    sheet.solverFamily = 'strict2stage';
+    sheet.wastes = sortStrict2StageWastesByCutOrder(
+      computeStrict2StageWastes(sheet.strict2Stage, trim, trim, usableW, usableH, sw, sh, k, trim)
+        .filter(w => w && !w.isTrimBorder && w.w > 5 && w.h > 5)
+        .map(w => ({
+          ...w,
+          type: (typeof isUsableWasteDims === 'function' && isUsableWasteDims(w.w, w.h)) ? 'usable' : 'scrap'
+        })),
+      sheet.strict2Stage, trim, trim, usableW, usableH
+    );
+    const steps = buildStrict2StageCutPlanSteps(strictStrips, stage, {
+      toU, fromU, originXU, originYU, usableSwU, usableShU,
+      sw, sh, swU, EPSU: 1, kerfU: kU, trim
+    });
+    sheet.cutPlan = { mode: 'strict-2stage', firstStage: stage, steps };
+    sheet.cutMetrics = buildCutPlanMetrics(sheet.cutPlan);
+    if (typeof storeCutPlanInCache === 'function') storeCutPlanInCache(sheet, sheet.cutPlan);
+    return sheet;
+  };
+
+  const runStrategy = (stage, orientMode, cohesiveOnly, minTuckRatio) => {
+    const usableAlongU = stage === 'horizontal' ? usableSwU : usableShU;
+    const usableAcrossU = stage === 'horizontal' ? usableShU : usableSwU;
+
+    const remainingByFam = new Map();
+    const initialCountByFam = new Map();
+    for (const it of validItems) {
+      const fKey = makeFamilyKey(it);
+      if (!remainingByFam.has(fKey)) remainingByFam.set(fKey, []);
+      remainingByFam.get(fKey).push(it);
+    }
+    for (const [fKey, arr] of remainingByFam.entries()) {
+      initialCountByFam.set(fKey, arr.length);
+    }
+
+    const totalRemainingCount = () => {
+      let c = 0;
+      for (const arr of remainingByFam.values()) c += arr.length;
+      return c;
+    };
+
+    const getFamOrients = (fKey) => {
+      const arr = remainingByFam.get(fKey);
+      if (!arr || arr.length === 0) return [];
+      return getOrientationsForStage(arr[0], stage, usableAlongU, usableAcrossU);
+    };
+
+    // Oblicz współdzielone wymiary across (ważone polem powierzchni rodzin)
+    const choosePreferredOrient = (fKey, orients, tierAreaMap) => {
+      if (orients.length <= 1) return orients[0] || null;
+      const arr = remainingByFam.get(fKey) || [];
+      if (orientMode === 'long-along') {
+        return orients.slice().sort((a, b) => (b.alongU - a.alongU) || (a.acrossU - b.acrossU))[0];
+      }
+      if (orientMode === 'short-along') {
+        return orients.slice().sort((a, b) => (a.alongU - b.alongU) || (b.acrossU - a.acrossU))[0];
+      }
+      // shared-across / tall-strip-stack
+      const scored = orients.map(o => {
+        const tierKey = Math.round(o.acrossU / 50); // tolerancja 0.5 mm
+        const sharedInfo = tierAreaMap.get(tierKey) || { area: 0, famCount: 0 };
+        const sharingBonus = sharedInfo.famCount >= 2 ? sharedInfo.area : 0;
+        const alongBonus = (orientMode === 'shared-across' ? 0.08 : 0.02) * o.alongU * (arr.length > 0 ? arr[0].w * arr[0].h : 1) * 1e-6;
+        return { o, score: sharingBonus * 1e-6 + alongBonus };
+      });
+      scored.sort((a, b) => b.score - a.score || (b.o.alongU - a.o.alongU));
+      return scored[0].o;
+    };
+
+    const buildTierAreaMap = () => {
+      const map = new Map();
+      for (const [fKey, arr] of remainingByFam.entries()) {
+        if (!arr || arr.length === 0) continue;
+        const orients = getFamOrients(fKey);
+        const famArea = arr.reduce((s, it) => s + (it.w || 0) * (it.h || 0), 0);
+        const seenTiers = new Set();
+        for (const o of orients) {
+          const tierKey = Math.round(o.acrossU / 50);
+          if (seenTiers.has(tierKey)) continue;
+          seenTiers.add(tierKey);
+          if (!map.has(tierKey)) map.set(tierKey, { area: 0, famCount: 0 });
+          const entry = map.get(tierKey);
+          entry.area += famArea;
+          entry.famCount += 1;
+        }
+      }
+      return map;
+    };
+
+    // Stała preferowana orientacja dla każdej rodziny na całe zlecenie (zero orientationSplits!)
+    const initialTierMap = buildTierAreaMap();
+    const lockedOrientByFam = new Map();
+    for (const fKey of remainingByFam.keys()) {
+      const chosen = choosePreferredOrient(fKey, getFamOrients(fKey), initialTierMap);
+      if (chosen) lockedOrientByFam.set(fKey, chosen);
+    }
+
+    const sheets = [];
+    while (totalRemainingCount() > 0 && sheets.length < limitSheets) {
+      const stripsData = [];
+      let stripCursorU = 0;
+      let placedAnyOnSheet = false;
+
+      while (totalRemainingCount() > 0) {
+        const remAcrossU = usableAcrossU - stripCursorU;
+        if (remAcrossU <= 0) break;
+
+        const tierMap = buildTierAreaMap();
+        // Wybierz rodzinę-zalążek (seed) dla kolejnego pasa
+        const eligibleFams = [];
+        for (const [fKey, arr] of remainingByFam.entries()) {
+          if (!arr || arr.length === 0) continue;
+          const locked = lockedOrientByFam.get(fKey);
+          const orients = getFamOrients(fKey);
+          const useO = (locked && locked.acrossU <= remAcrossU + 1)
+            ? locked
+            : (!cohesiveOnly ? orients.find(o => o.acrossU <= remAcrossU + 1) : null);
+          if (!useO || useO.acrossU > remAcrossU + 1) continue;
+          const famArea = arr.reduce((s, it) => s + (it.w || 0) * (it.h || 0), 0);
+          const tierKey = Math.round(useO.acrossU / 50);
+          const tierInfo = tierMap.get(tierKey) || { area: famArea, famCount: 1 };
+          const maxPieceArea = (arr[0].w || 0) * (arr[0].h || 0);
+          eligibleFams.push({
+            fKey, count: arr.length, orient: useO, famArea, maxPieceArea,
+            tierArea: tierInfo.area, tierFamCount: tierInfo.famCount
+          });
+        }
+        if (eligibleFams.length === 0) break;
+
+        // Najpierw duże i współdzielone wysokości pasów (np. 460 mm z 990+780), potem unikalne duże (550×550), potem drobne serie
+        eligibleFams.sort((a, b) => {
+          const aLargeOrShared = (a.tierFamCount >= 2 && a.maxPieceArea >= 100000) || a.maxPieceArea >= 150000 ? 1 : 0;
+          const bLargeOrShared = (b.tierFamCount >= 2 && b.maxPieceArea >= 100000) || b.maxPieceArea >= 150000 ? 1 : 0;
+          if (aLargeOrShared !== bLargeOrShared) return bLargeOrShared - aLargeOrShared;
+          if (aLargeOrShared) {
+            if (Math.abs(b.tierArea - a.tierArea) > 1000) return b.tierArea - a.tierArea;
+            if (b.orient.acrossU !== a.orient.acrossU) return b.orient.acrossU - a.orient.acrossU;
+          }
+          if (Math.abs(b.famArea - a.famArea) > 1000) return b.famArea - a.famArea;
+          return b.orient.acrossU - a.orient.acrossU;
+        });
+
+        const seed = eligibleFams[0];
+        let stripAcrossU = seed.orient.acrossU;
+        const cols = [];
+        let usedAlongU = 0;
+
+        // Sprawdź, czy seed to mała wielosztukowa rodzina bez partnerów dzielących jej dokładną wysokość
+        const sameTierCands = [];
+        for (const ef of eligibleFams) {
+          if (Math.abs(ef.orient.acrossU - stripAcrossU) <= 50) {
+            const arr = remainingByFam.get(ef.fKey) || [];
+            for (const it of arr) {
+              sameTierCands.push({ famKey: ef.fKey, item: it, orient: ef.orient });
+            }
+          }
+        }
+
+        const totalSameTierAlong = sameTierCands.reduce((s, c) => s + c.orient.alongU, 0) + Math.max(0, sameTierCands.length - 1) * kU;
+        const seedArrLen = (remainingByFam.get(seed.fKey) || []).length;
+        const isMultiRowMonoCandidate = sameTierCands.length === seedArrLen && seedArrLen >= 2 && totalSameTierAlong > usableAlongU + 1;
+
+        if (isMultiRowMonoCandidate) {
+          // Dedykowany pas mono-family (np. 10× 510×60 w 5×2 lub 9× 350×80 w 4×2+1)
+          let block = computeWholeFamilyBlock(seedArrLen, seed.orient, usableAlongU, remAcrossU);
+          if (!block && !cohesiveOnly) {
+            const altOrients = getFamOrients(seed.fKey);
+            for (const alt of altOrients) {
+              if (alt === seed.orient) continue;
+              const altBlock = computeWholeFamilyBlock(seedArrLen, alt, usableAlongU, remAcrossU);
+              if (altBlock && (!block || altBlock.neededAcrossU < block.neededAcrossU)) {
+                block = altBlock;
+              }
+            }
+          }
+          if (block) {
+            const arr = remainingByFam.get(seed.fKey);
+            const useO = block.orient;
+            stripAcrossU = block.neededAcrossU;
+            let idx = 0;
+            for (let c = 0; c < block.cols && idx < arr.length; c++) {
+              const colItems = [];
+              for (let r = 0; r < block.rows && idx < arr.length; r++) {
+                colItems.push({ item: arr[idx++], orient: useO });
+              }
+              cols.push({ sizeU: useO.alongU, items: colItems });
+            }
+            usedAlongU = block.neededAlongU;
+            remainingByFam.delete(seed.fKey);
+          } else {
+            // Nie mieści się cała rodzina — włóż tyle pełnych kolumn, ile zmieści się na szerokość/wysokość pasa
+            const arr = remainingByFam.get(seed.fKey);
+            const useO = seed.orient;
+            const maxRows = Math.max(1, Math.min(arr.length, Math.floor((remAcrossU + kU + 1) / (useO.acrossU + kU))));
+            const maxCols = Math.max(1, Math.floor((usableAlongU + kU + 1) / (useO.alongU + kU)));
+            const takeCount = Math.min(arr.length, maxRows * maxCols);
+            const actualRows = Math.min(takeCount, maxRows);
+            const actualCols = Math.ceil(takeCount / actualRows);
+            stripAcrossU = actualRows * useO.acrossU + (actualRows - 1) * kU;
+            let idx = 0;
+            for (let c = 0; c < actualCols && idx < takeCount; c++) {
+              const colItems = [];
+              for (let r = 0; r < actualRows && idx < takeCount; r++) {
+                colItems.push({ item: arr[idx++], orient: useO });
+              }
+              cols.push({ sizeU: useO.alongU, items: colItems });
+            }
+            usedAlongU = actualCols * useO.alongU + (actualCols - 1) * kU;
+            const leftover = arr.slice(takeCount);
+            if (leftover.length > 0) remainingByFam.set(seed.fKey, leftover);
+            else remainingByFam.delete(seed.fKey);
+          }
+        } else {
+          // Pas mistrzowski (master strip): najpierw dokładny podzbiór dzielący wysokość pasa
+          const chosen = pickBestAlongSubset(sameTierCands, usableAlongU);
+          const takenIds = new Set(chosen.map(c => c.item.id));
+          for (const c of chosen) {
+            cols.push({ sizeU: c.orient.alongU, items: [c] });
+          }
+          usedAlongU = chosen.reduce((s, c) => s + c.orient.alongU, 0) + Math.max(0, chosen.length - 1) * kU;
+          for (const [fKey, arr] of Array.from(remainingByFam.entries())) {
+            const rem = arr.filter(it => !takenIds.has(it.id));
+            if (rem.length === 0) remainingByFam.delete(fKey);
+            else remainingByFam.set(fKey, rem);
+          }
+
+          // Faza 2: wpasuj kompatybilną dużą formatkę (across >= 0.70 * stripAcrossU) jeśli została wolna długość pasa
+          let remAlongU = usableAlongU - usedAlongU - (cols.length > 0 ? kU : 0);
+          while (remAlongU > 0) {
+            let bestPartner = null;
+            for (const [fKey, arr] of remainingByFam.entries()) {
+              if (!arr || arr.length === 0) continue;
+              const o = lockedOrientByFam.get(fKey);
+              if (!o) continue;
+              if (o.acrossU > stripAcrossU + 1) continue;
+              if (o.alongU > remAlongU + 1) continue;
+              if (o.acrossU < stripAcrossU * 0.70) continue;
+              const pieceArea = (arr[0].w || 0) * (arr[0].h || 0);
+              if (pieceArea < 120000) continue;
+              const score = o.acrossU * 1000 + o.alongU;
+              if (!bestPartner || score > bestPartner.score) {
+                bestPartner = { fKey, item: arr[0], orient: o, score };
+              }
+            }
+            if (!bestPartner) break;
+            cols.push({ sizeU: bestPartner.orient.alongU, items: [{ item: bestPartner.item, orient: bestPartner.orient }] });
+            usedAlongU += (cols.length > 1 ? kU : 0) + bestPartner.orient.alongU;
+            const arr = remainingByFam.get(bestPartner.fKey);
+            const left = arr.filter(it => it.id !== bestPartner.item.id);
+            if (left.length === 0) remainingByFam.delete(bestPartner.fKey);
+            else remainingByFam.set(bestPartner.fKey, left);
+            remAlongU = usableAlongU - usedAlongU - kU;
+          }
+
+          // Faza 3: wpasuj CAŁĄ rodzinę w blok rows×cols do pozostałej kieszeni pasa (np. 2×2 z 240×230 obok 550×550 + 780×460)
+          while (remAlongU > 0) {
+            let bestTuck = null;
+            for (const [fKey, arr] of remainingByFam.entries()) {
+              if (!arr || arr.length === 0) continue;
+              const locked = lockedOrientByFam.get(fKey);
+              const tuckOrients = (cohesiveOnly && locked) ? [locked] : getFamOrients(fKey);
+              // W trybie spójnym najpierw sprawdź orientację zablokowaną, a jeśli mała rodzina może utworzyć blok
+              // wyłącznie po obrocie (lub w znacznie mniej pod-pasków bez cięcia drobnych ścinków) i nigdzie indziej
+              // jeszcze nie była kładziona — dopuść jednolity obrót całej rodziny!
+              const alreadyPlaced = (arr.length < (initialCountByFam.get(fKey) || 0));
+              const candOrients = (!alreadyPlaced) ? getFamOrients(fKey) : tuckOrients;
+              const blk = computeTuckFamilyBlock(arr.length, candOrients, remAlongU, stripAcrossU, minTuckRatio);
+              if (!blk) continue;
+              if (!bestTuck || blk.score > bestTuck.blk.score) {
+                bestTuck = { fKey, blk, alreadyPlaced };
+              }
+            }
+            if (!bestTuck) break;
+            const arr = remainingByFam.get(bestTuck.fKey);
+            const { rows, cols: blkCols, orient, neededAlongU } = bestTuck.blk;
+            if (!bestTuck.alreadyPlaced) lockedOrientByFam.set(bestTuck.fKey, orient);
+            let idx = 0;
+            for (let c = 0; c < blkCols && idx < arr.length; c++) {
+              const colItems = [];
+              for (let r = 0; r < rows && idx < arr.length; r++) {
+                colItems.push({ item: arr[idx++], orient });
+              }
+              cols.push({ sizeU: orient.alongU, items: colItems });
+            }
+            usedAlongU += kU + neededAlongU;
+            remainingByFam.delete(bestTuck.fKey);
+            remAlongU = usableAlongU - usedAlongU - kU;
+          }
+
+          // Faza 4 (tylko gdy !cohesiveOnly): jeśli w końcówce pasa zostało miejsce, dobierz pojedyncze elementy gdy brakuje miejsca na nowy pas
+          if (!cohesiveOnly) {
+            while (remAlongU > 0) {
+              let bestSingle = null;
+              for (const [fKey, arr] of remainingByFam.entries()) {
+                if (!arr || arr.length === 0) continue;
+                const orients = getFamOrients(fKey);
+                for (const o of orients) {
+                  if (o.alongU > remAlongU + 1 || o.acrossU > stripAcrossU + 1) continue;
+                  const maxRows = Math.min(arr.length, Math.floor((stripAcrossU + kU + 1) / (o.acrossU + kU)));
+                  const colAcross = maxRows * o.acrossU + (maxRows - 1) * kU;
+                  const score = colAcross * 10 + o.alongU;
+                  if (!bestSingle || score > bestSingle.score) {
+                    bestSingle = { fKey, maxRows, orient: o, score };
+                  }
+                }
+              }
+              if (!bestSingle) break;
+              const arr = remainingByFam.get(bestSingle.fKey);
+              const take = arr.slice(0, bestSingle.maxRows);
+              cols.push({ sizeU: bestSingle.orient.alongU, items: take.map(it => ({ item: it, orient: bestSingle.orient })) });
+              usedAlongU += kU + bestSingle.orient.alongU;
+              const left = arr.slice(bestSingle.maxRows);
+              if (left.length === 0) remainingByFam.delete(bestSingle.fKey);
+              else remainingByFam.set(bestSingle.fKey, left);
+              remAlongU = usableAlongU - usedAlongU - kU;
+            }
+          }
+        }
+
+        if (cols.length === 0) break;
+        // Normalizuj wysokość pasa do faktycznego max z ułożonych kolumn (nie tracimy mm)
+        let actualAcrossU = 0;
+        for (const col of cols) {
+          const ch = col.items.reduce((s, e) => s + e.orient.acrossU, 0) + Math.max(0, col.items.length - 1) * kU;
+          if (ch > actualAcrossU) actualAcrossU = ch;
+        }
+        stripsData.push({ startU: stripCursorU, sizeU: actualAcrossU, cols });
+        stripCursorU += actualAcrossU + kU;
+        placedAnyOnSheet = true;
+      }
+
+      if (!placedAnyOnSheet) break;
+      const sheetObj = buildSheetFromStrips(stripsData, stage);
+      if (validateSheetPhysicalFeasibility(sheetObj, k, { requireGuillotinePlan: true }).length > 0) {
+        return null;
+      }
+      sheets.push(sheetObj);
+    }
+
+    const skipped = totalRemainingCount();
+    const resObj = { sheets, skipped, firstStage: stage, searchKey: `family-grouped-${stage}-${orientMode}-${cohesiveOnly ? 'cohesive' : 'flex'}` };
+    const coh = computeResultFamilyCohesionMetrics(resObj);
+    const totalSteps = sheets.reduce((s, sh) => s + ((sh.cutMetrics && sh.cutMetrics.steps) || 0), 0);
+    return {
+      resObj,
+      skipped,
+      sheetsCount: sheets.length,
+      orientationSplits: coh.orientationSplits,
+      familyBandSplits: coh.familyBandSplits,
+      wasteCount: coh.wasteCount,
+      largestWasteArea: coh.largestWasteArea,
+      totalSteps
+    };
+  };
+
+  const target = options.target || (typeof getOptimizationTarget === 'function' ? getOptimizationTarget() : 'waste');
+  let best = null;
+  const isBetter = (cand, cur) => {
+    if (!cand) return false;
+    if (!cur) return true;
+    if (cand.skipped !== cur.skipped) return cand.skipped < cur.skipped;
+    if (cand.sheetsCount !== cur.sheetsCount) return cand.sheetsCount < cur.sheetsCount;
+    if (cand.orientationSplits !== cur.orientationSplits) return cand.orientationSplits < cur.orientationSplits;
+    if (cand.familyBandSplits !== cur.familyBandSplits) return cand.familyBandSplits < cur.familyBandSplits;
+    if (target === 'remnants') {
+      if (Math.abs(cand.largestWasteArea - cur.largestWasteArea) > 100) return cand.largestWasteArea > cur.largestWasteArea;
+    }
+    if (cand.wasteCount !== cur.wasteCount) return cand.wasteCount < cur.wasteCount;
+    if (cand.totalSteps !== cur.totalSteps) return cand.totalSteps < cur.totalSteps;
+    return cand.largestWasteArea > cur.largestWasteArea;
+  };
+
+  for (const stage of stageDirs) {
+    if (deadlineMs > 0 && typeof isSolverTimeBudgetExpired === 'function' && isSolverTimeBudgetExpired(deadlineMs)) break;
+    for (const orientMode of ['shared-across', 'long-along', 'short-along']) {
+      if (deadlineMs > 0 && typeof isSolverTimeBudgetExpired === 'function' && isSolverTimeBudgetExpired(deadlineMs)) break;
+      const cohesiveCand = runStrategy(stage, orientMode, true, 0.55);
+      if (isBetter(cohesiveCand, best)) best = cohesiveCand;
+      if (!cohesiveCand || cohesiveCand.skipped > 0 || cohesiveCand.sheetsCount > 1) {
+        if (deadlineMs > 0 && typeof isSolverTimeBudgetExpired === 'function' && isSolverTimeBudgetExpired(deadlineMs)) break;
+        const flexCand = runStrategy(stage, orientMode, false, 0.45);
+        if (isBetter(flexCand, best)) best = flexCand;
+      }
+    }
+  }
+
+  return best ? best.resObj : { sheets: [], skipped: validItems.length, firstStage };
+}
+
 // NOWE: Główna funkcja optymalizacji dla wielu płyt o różnych wymiarach
 function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {}) {
   const optimizeStartedAt = getSolverNowMs();
@@ -18050,6 +18863,48 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
     } catch (e) {
       recordSolverDiagnostic('lp-colgen-simplex', e);
       console.warn('[lp-colgen-simplex] błąd:', e && e.message ? e.message : e);
+    }
+  }
+
+  // Komercyjny kandydat pasowy z grupowaniem rodzin (strict-2stage) — uruchamiany dla KAŻDEGO celu optymalizacji
+  // oraz obu trybów panelSawStrict2Stage (true/false), aby wykluczyć rozrzucanie formatek i mieszanie orientacji.
+  if (!isSolverTimeBudgetExpired(optimizationDeadlineMs) && sortedItems.length <= 450) {
+    try {
+      const firstSheetDef = sortedSheets[0];
+      const allUniformSheets = firstSheetDef && sortedSheets.every(s =>
+        Math.abs((Number(s.w) || 0) - (Number(firstSheetDef.w) || 0)) <= 0.01 &&
+        Math.abs((Number(s.h) || 0) - (Number(firstSheetDef.h) || 0)) <= 0.01
+      );
+      if (allUniformSheets && firstSheetDef.w > 0 && firstSheetDef.h > 0) {
+        const famDirs = getFirstCutDirectionsToTry();
+        const stageArg = (famDirs && famDirs.length === 1) ? famDirs[0] : 'both';
+        const fgRaw = familyGroupedStripPack(sortedItems, firstSheetDef.w, firstSheetDef.h, kerf, stageArg, sortedSheets.length, { target, deadlineMs: optimizationDeadlineMs });
+        if (fgRaw && Array.isArray(fgRaw.sheets) && fgRaw.sheets.length > 0) {
+          fgRaw.sheets.forEach((sh, idx) => {
+            const src = sortedSheets[idx] || firstSheetDef;
+            if (src) {
+              if (src.id != null) sh.sourceSheetId = src.id;
+              if (src.name) sh.sourceSheetName = src.name;
+              if (src.type) sh.sourceSheetType = src.type;
+              sh.sourceSheetDims = `${src.w}×${src.h}`;
+            }
+          });
+          const fgNormalized = summarizeOptimizationResult({
+            sheets: fgRaw.sheets,
+            skipped: Math.max(0, Number(fgRaw.skipped) || 0),
+            searchKey: fgRaw.searchKey || 'family-grouped-strict-2stage',
+            requestedOptimizationMode: profile.requestedMode,
+            resolvedOptimizationMode: profile.resolvedMode,
+            optimizationProfileName: profile.name
+          }, sheetTypes.length);
+          fgNormalized.searchKey = fgNormalized.searchKey || fgRaw.searchKey || 'family-grouped-strict-2stage';
+          evaluatedCandidates.push(fgNormalized);
+          bestResult = compareStrict2StageResults(bestResult, fgNormalized);
+        }
+      }
+    } catch (e) {
+      recordSolverDiagnostic('family-grouped-strict-2stage', e);
+      console.warn('[family-grouped-strict-2stage] błąd:', e && e.message ? e.message : e);
     }
   }
 
@@ -19983,7 +20838,31 @@ function addWasteLabel(wasteG, waste, scale, fontSize) {
   const wPx = waste.w * scale;
   const hPx = waste.h * scale;
 
-  const pad = 4;
+  const pad = 2;
+  const availW = wPx - pad * 2;
+  const availH = hPx - pad * 2;
+  if (availW <= 4 || availH <= 4) return;
+
+  const minFont = 6.5;
+  const charFactor = 0.62;
+  const maxHorizontalFont = availW / (label.length * charFactor);
+  const maxVerticalFont = availH / (label.length * charFactor);
+
+  // Wybierz orientację z największą czytelną czcionką, która faktycznie mieści się w odpadzie
+  let chosenFont = Math.min(fontSize, Math.min(maxHorizontalFont, availH * 0.85));
+  let rotate = false;
+  if (chosenFont < minFont || maxVerticalFont > maxHorizontalFont * 1.15 && maxHorizontalFont < fontSize) {
+    const rotFont = Math.min(fontSize, Math.min(maxVerticalFont, availW * 0.85));
+    if (rotFont > chosenFont) {
+      chosenFont = rotFont;
+      rotate = true;
+    }
+  }
+
+  // Jeśli etykieta nie mieści się ani w poziomie, ani w pionie nawet przy minimalnej czcionce — pomiń (nie nachodzi na sąsiednie odpady)
+  if (chosenFont < minFont) return;
+
+  const finalFont = Math.round(chosenFont * 10) / 10;
   const cx = waste.x * scale + wPx / 2;
   const cy = waste.y * scale + hPx / 2;
 
@@ -19992,32 +20871,18 @@ function addWasteLabel(wasteG, waste, scale, fontSize) {
 
   const text = document.createElementNS("http://www.w3.org/2000/svg", "text");
   text.setAttribute("x", cx);
-  text.setAttribute("y", cy + fontSize * 0.3);
+  text.setAttribute("y", cy + (rotate ? 0 : finalFont * 0.08));
   text.setAttribute("text-anchor", "middle");
   text.setAttribute("dominant-baseline", "middle");
   text.setAttribute("font-family", "Inter, sans-serif");
-  text.setAttribute("font-size", fontSize);
+  text.setAttribute("font-size", finalFont);
   text.setAttribute("font-weight", "500");
   text.setAttribute("fill", "#92400e");
   text.setAttribute("pointer-events", "none");
   text.textContent = label;
 
-  // Szacowanie szerokości tekstu (bez mierzenia DOM)
-  const approxTextWidth = label.length * fontSize * 0.62;
-  const fitsHorizontally = approxTextWidth <= (wPx - pad * 2);
-  const fitsVerticallyIfRotated = approxTextWidth <= (hPx - pad * 2);
-
-  // Jeśli nie mieści się w poziomie, a zmieści się po obrocie - obróć
-  if (!fitsHorizontally && fitsVerticallyIfRotated) {
+  if (rotate) {
     text.setAttribute("transform", `rotate(-90 ${cx} ${cy})`);
-  } else {
-    // Jeśli i tak jest na styk, wciśnij do środka odpadu (żeby nie wychodziło poza płytę)
-    const minX = waste.x * scale + pad;
-    const maxX = waste.x * scale + wPx - pad;
-    const minY = waste.y * scale + pad;
-    const maxY = waste.y * scale + hPx - pad;
-    text.setAttribute("x", clamp(cx, minX, maxX));
-    text.setAttribute("y", clamp(cy + fontSize * 0.3, minY, maxY));
   }
 
   wasteG.appendChild(text);
