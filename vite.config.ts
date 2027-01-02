@@ -90,7 +90,7 @@ export default defineConfig(() => {
           scope: './',
           display: 'standalone',
           orientation: 'any',
-          background_color: '#f8fafc',
+          background_color: '#ffffff',
           theme_color: '#78be20',
           lang: 'pl',
           categories: ['productivity', 'utilities', 'business'],

@@ -38,7 +38,7 @@ export function AppHeader({
           <div className="header-logo" aria-hidden="true">
             <img
               className="header-logo-mark"
-              src="./pwa-192x192.png"
+              src="./header-logo.png"
               alt="Konfigurator Rozkroju Płyt"
               width={50}
               height={50}
