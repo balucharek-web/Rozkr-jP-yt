@@ -9350,6 +9350,10 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
         return evaluations[0];
       }
 
+      if (candidates.length > 64) {
+        return evaluations[0];
+      }
+
       const crossLookaheadLimit = candidates.length > 28
         ? Math.min(2, workshopLookaheadTopCandidates)
         : (candidates.length > 16 ? Math.min(3, workshopLookaheadTopCandidates) : workshopLookaheadTopCandidates);
@@ -10021,6 +10025,10 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
         if (beamState && beamState.firstEvaluation && beamState.firstEvaluation.sizeU > 0) {
           return beamState.firstEvaluation;
         }
+      }
+
+      if (candidates.length > 64) {
+        return orderedEvaluations[0];
       }
 
       if (candidates.length > 64) {
