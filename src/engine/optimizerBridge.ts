@@ -24,6 +24,10 @@ export interface EngineGlobalFunctions {
   CutlistProBridge?: CutlistEngineBridge;
   __edgeThicknessMm?: number;
   __trimPerEdge?: TrimPerEdge;
+  __usableWasteMinW?: number;
+  __usableWasteMinH?: number;
+  __autoWorkshopThresholds?: boolean;
+  __solverCosts?: Record<string, unknown> | null;
   __optimizerEngineScriptPromise?: Promise<boolean>;
 }
 

@@ -1118,7 +1118,7 @@ test('exactGuillotineTailPack znajduje dokładne gilotynowe ułożenie dla <=12 
 test('DP do 24 grup oraz pure-JS dual-price Column Generation działają poprawnie i są podpięte do optimizeForMultipleSheets', () => {
   assert.match(ENGINE_SOURCE, /if \(groupMap\.size > 24\) return null;/);
   assert.doesNotMatch(ENGINE_SOURCE, /if \(groupMap\.size > 16\) return null;/);
-  assert.match(ENGINE_SOURCE, /runColumnGenerationMultiSheetPass\(sortedItems,\s*sortedSheets,\s*kerf,\s*effectiveTrimMm,\s*optimizationDeadlineMs\)/);
+  assert.match(ENGINE_SOURCE, /runColumnGenerationMultiSheetPass\(sortedItems,\s*sortedSheets,\s*kerf,\s*effectiveTrimMm,\s*optimizationDeadlineMs(?:,\s*solverContextForPasses)?\)/);
 
   const ctx = loadEngineSandbox({
     DIM_EPS: 0.01,
@@ -1382,7 +1382,7 @@ test('punkt 2: exactGuillotineTailPack ma kanoniczną deduplikację symetrii i w
 });
 
 test('punkt 4: Two-Phase Simplex LP spełnia silną dualność, a LP Column Generation obsługuje mieszane pule płyt i >24 grupy formatek', () => {
-  assert.match(ENGINE_SOURCE, /runLpColumnGenerationMultiSheetPass\(sortedItems,\s*sortedSheets,\s*kerf,\s*effectiveTrimMm,\s*optimizationDeadlineMs\)/);
+  assert.match(ENGINE_SOURCE, /runLpColumnGenerationMultiSheetPass\(sortedItems,\s*sortedSheets,\s*kerf,\s*effectiveTrimMm,\s*optimizationDeadlineMs(?:,\s*solverContextForPasses)?\)/);
 
   const ctx = loadEngineSandbox({
     DIM_EPS: 0.01,
@@ -2373,5 +2373,136 @@ test('drawSheetSVG w trybie PDF/druku zapewnia margines dla wymiarów zewnętrzn
     assert.ok(all.includes('460') && all.includes('590'), `isPrint=${isPrint}: duża formatka 460×590 powinna mieć wymiary na krawędziach`);
   }
 });
+
+test('estimateSawCycleTimeSeconds i computeSolutionCycleTimeSec liczą czas cyklu oraz rabat cięcia pakietowego', () => {
+  const ctx = loadEngineSandbox();
+  vm.runInContext(
+    [
+      'const DEFAULT_SAW_MACHINE_MODEL = Object.freeze({ cutSpeedMmPerSec: 180, returnOverheadSec: 2.5, setupSec: 4.0, rotationSec: 6.0, sheetLoadSec: 15.0 });',
+      extractFunction(ENGINE_SOURCE, 'resolveSawMachineModel'),
+      extractFunction(ENGINE_SOURCE, 'estimateSawCycleTimeSeconds'),
+      extractFunction(ENGINE_SOURCE, 'computeSolutionCycleTimeSec'),
+    ].join('\n\n'),
+    ctx,
+  );
+  const single = ctx.estimateSawCycleTimeSeconds({ cutLengthMm: 18000, steps: 10, setups: 4, directionChanges: 2, sheetCount: 4, stackDivisor: 1 });
+  const stacked = ctx.estimateSawCycleTimeSeconds({ cutLengthMm: 18000, steps: 10, setups: 4, directionChanges: 2, sheetCount: 4, stackDivisor: 2 });
+  assert.ok(single > 150, `oczekiwano realistycznego czasu cyklu, otrzymano ${single}`);
+  assert.ok(stacked < single, 'cięcie pakietowe (stackDivisor > 1) musi skracać czas załadunku');
+});
+
+test('computeSolutionEconomicCost obsługuje remnantValuePct oraz sawHourlyRate', () => {
+  const ctx = loadEngineSandbox();
+  vm.runInContext(
+    [
+      'const DEFAULT_SAW_MACHINE_MODEL = Object.freeze({ cutSpeedMmPerSec: 180, returnOverheadSec: 2.5, setupSec: 4.0, rotationSec: 6.0, sheetLoadSec: 15.0 });',
+      extractFunction(ENGINE_SOURCE, 'resolveSawMachineModel'),
+      extractFunction(ENGINE_SOURCE, 'estimateSawCycleTimeSeconds'),
+      extractFunction(ENGINE_SOURCE, 'computeSolutionCycleTimeSec'),
+      extractFunction(ENGINE_SOURCE, 'computeSolutionEconomicCost'),
+    ].join('\n\n'),
+    ctx,
+  );
+  const result = {
+    sheets: [
+      {
+        sheetW: 2000,
+        sheetH: 1000,
+        cutPlan: { steps: [{ lengthMm: 2000, direction: 'horizontal' }] },
+        wastes: [
+          { w: 1000, h: 1000, type: 'usable' }, // 1 m² usable
+          { w: 1000, h: 200, type: 'scrap' },   // scrap — brak kredytu
+        ],
+      },
+    ],
+    totalCutSteps: 1,
+    totalSetups: 1,
+    totalDirectionChanges: 0,
+    totalCutLengthMm: 2000,
+    skipped: 0,
+  };
+  const eco = ctx.computeSolutionEconomicCost(result, {
+    sheetPriceMode: 'm2',
+    sheetPrice: 100,
+    remnantValuePct: 50,
+    sawHourlyRate: 120,
+    currency: 'PLN',
+  });
+  assert.equal(eco.materialCost, 200);
+  assert.equal(eco.remnantCredit, 50); // 1 m² * (100 * 50%)
+  assert.ok(eco.machineTimeCost > 0, 'machineTimeCost powinien być dodatni przy sawHourlyRate > 0');
+  assert.equal(eco.totalCost, Math.round((eco.materialCost + eco.cutCost - eco.remnantCredit) * 100) / 100);
+});
+
+test('compareCarpenterPreference stawia metryki maszyny (kierunki/ustawienia/kroki) przed heurystyką stripMix', () => {
+  const { compareCarpenterPreference } = loadEngineSandbox();
+  const slowerTidy = {
+    sheets: [{ sheetW: 2800, sheetH: 2070 }],
+    panelSawPenalty: 0,
+    nonStrictSheetCount: 0,
+    strictSheetCount: 1,
+    stripMixPenalty: 0,
+    directionChanges: 5,
+    setups: 8,
+    cutSteps: 16,
+    cutLengthMm: 14000,
+    wasteArea: 500000,
+  };
+  const fasterSlightMix = {
+    ...slowerTidy,
+    stripMixPenalty: 0.4,
+    directionChanges: 2,
+    setups: 4,
+    cutSteps: 10,
+    cutLengthMm: 9500,
+  };
+  assert.equal(compareCarpenterPreference(slowerTidy, fasterSlightMix), 1);
+});
+
+test('komparator celu waste stosuje względne EPS_AREA i nie robi sieczki dla 2 cm²', () => {
+  const ctx = loadEngineSandbox({
+    getOptimizationTarget: () => 'waste',
+    isCarpenterFirstOptimizationTarget: () => false,
+    getSolverFamilyPriority: () => 0,
+    computeOptimizationCompositeScore: () => 0,
+    computeResultFamilyCohesionMetrics: (r) => ({ orientationSplits: r.orientSplits || 0, familyBandSplits: r.bandSplits || 0, wasteCount: r.wasteCount || 0 }),
+    DEFAULT_SAW_MACHINE_MODEL: { cutSpeedMmPerSec: 180, returnOverheadSec: 2.5, setupSec: 4.0, rotationSec: 6.0, sheetLoadSec: 15.0 },
+  });
+  vm.runInContext(
+    [
+      extractFunction(ENGINE_SOURCE, 'resolveSawMachineModel'),
+      extractFunction(ENGINE_SOURCE, 'estimateSawCycleTimeSeconds'),
+      extractFunction(ENGINE_SOURCE, 'computeSolutionCycleTimeSec'),
+      extractFunction(ENGINE_SOURCE, 'compareStrict2StageResults'),
+    ].join('\n\n'),
+    ctx,
+  );
+  const sliverSavedButChopped = {
+    label: 'chopped',
+    skipped: 0,
+    sheets: [{ sheetW: 2800, sheetH: 2070 }],
+    totalScrapArea: 500000,
+    totalWasteArea: 500000,
+    largestUsableRemnantArea: 120000,
+    wasteCount: 8,
+    orientSplits: 2,
+    bandSplits: 2,
+    totalCutSteps: 22,
+  };
+  const cleanBigRemnant = {
+    label: 'clean',
+    skipped: 0,
+    sheets: [{ sheetW: 2800, sheetH: 2070 }],
+    totalScrapArea: 500200, // +2 cm² na płycie 57 960 cm² -> w ramach tolerancji 0.15%!
+    totalWasteArea: 500200,
+    largestUsableRemnantArea: 420000,
+    wasteCount: 2,
+    orientSplits: 0,
+    bandSplits: 0,
+    totalCutSteps: 9,
+  };
+  assert.equal(ctx.compareStrict2StageResults(sliverSavedButChopped, cleanBigRemnant).label, 'clean');
+});
+
 
 

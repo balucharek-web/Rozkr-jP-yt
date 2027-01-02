@@ -323,6 +323,127 @@ function isUsableWasteDims(w, h) {
   return (ww + DIM_EPS >= uw) && (hh + DIM_EPS >= uh);
 }
 
+const DEFAULT_SAW_MACHINE_MODEL = Object.freeze({
+  cutSpeedMmPerSec: 180,
+  returnOverheadSec: 2.5,
+  setupSec: 4.0,
+  rotationSec: 6.0,
+  sheetLoadSec: 15.0
+});
+
+function resolveSawMachineModel(model = null) {
+  const src = (model && typeof model === 'object') ? model : {};
+  const posNum = (v, fallback) => (Number.isFinite(Number(v)) && Number(v) > 0) ? Number(v) : fallback;
+  const nonNegNum = (v, fallback) => (Number.isFinite(Number(v)) && Number(v) >= 0) ? Number(v) : fallback;
+  return {
+    cutSpeedMmPerSec: posNum(src.cutSpeedMmPerSec, DEFAULT_SAW_MACHINE_MODEL.cutSpeedMmPerSec),
+    returnOverheadSec: nonNegNum(src.returnOverheadSec, DEFAULT_SAW_MACHINE_MODEL.returnOverheadSec),
+    setupSec: nonNegNum(src.setupSec, DEFAULT_SAW_MACHINE_MODEL.setupSec),
+    rotationSec: nonNegNum(src.rotationSec, DEFAULT_SAW_MACHINE_MODEL.rotationSec),
+    sheetLoadSec: nonNegNum(src.sheetLoadSec, DEFAULT_SAW_MACHINE_MODEL.sheetLoadSec)
+  };
+}
+
+function estimateSawCycleTimeSeconds(params = {}, model = null) {
+  const m = resolveSawMachineModel(model);
+  const cutLengthMm = Math.max(0, Number(params.cutLengthMm) || 0);
+  const steps = Math.max(0, Number(params.steps) || 0);
+  const setups = Math.max(0, Number(params.setups) || 0);
+  const directionChanges = Math.max(0, Number(params.directionChanges) || 0);
+  const sheetCount = Math.max(0, Number(params.sheetCount) || 0);
+  const stackDivisor = Math.max(1, Number(params.stackDivisor) || 1);
+
+  const feedSec = cutLengthMm / m.cutSpeedMmPerSec;
+  const stepSec = steps * m.returnOverheadSec;
+  const setupSec = setups * m.setupSec;
+  const rotSec = directionChanges * m.rotationSec;
+  const loadSec = (sheetCount * m.sheetLoadSec) / stackDivisor;
+  return Math.round((feedSec + stepSec + setupSec + rotSec + loadSec) * 10) / 10;
+}
+
+function computeSolutionCycleTimeSec(result, model = null) {
+  if (!result) return 0;
+  if (Number.isFinite(result.estimatedCycleTimeSec) && result.estimatedCycleTimeSec > 0 && !model) {
+    return result.estimatedCycleTimeSec;
+  }
+  const sheetsList = Array.isArray(result.sheets) ? result.sheets : [];
+  let steps = Number(result.totalCutSteps) || 0;
+  let setups = Number(result.totalSetups) || 0;
+  let directionChanges = Number(result.totalDirectionChanges) || 0;
+  let cutLengthMm = Number(result.totalCutLengthMm) || 0;
+
+  if (sheetsList.length > 0 && steps === 0 && cutLengthMm === 0) {
+    for (const sh of sheetsList) {
+      if (!sh) continue;
+      if (sh.cutMetrics) {
+        steps += Number(sh.cutMetrics.steps) || 0;
+        setups += Number(sh.cutMetrics.setups) || 0;
+        directionChanges += Number(sh.cutMetrics.directionChanges) || 0;
+        cutLengthMm += Number(sh.cutMetrics.totalCutLengthMm) || 0;
+      } else if (sh.cutPlan && Array.isArray(sh.cutPlan.steps)) {
+        let prevDir = null;
+        for (const st of sh.cutPlan.steps) {
+          if (!st) continue;
+          steps += 1;
+          const lenMm = Number(st.lengthMm != null ? st.lengthMm : (st.len != null ? st.len : st.length)) || 0;
+          cutLengthMm += Math.max(0, lenMm);
+          if (st.direction && prevDir && st.direction !== prevDir) directionChanges += 1;
+          if (st.direction) prevDir = st.direction;
+        }
+      }
+    }
+  }
+
+  let stackDivisor = 1;
+  if (result.stackCuttingPlan && result.stackCuttingPlan.totalSheets > 0 && result.stackCuttingPlan.totalStacks > 0) {
+    stackDivisor = Math.max(1, result.stackCuttingPlan.totalSheets / result.stackCuttingPlan.totalStacks);
+  }
+  return estimateSawCycleTimeSeconds({
+    cutLengthMm,
+    steps,
+    setups,
+    directionChanges,
+    sheetCount: sheetsList.length,
+    stackDivisor
+  }, model);
+}
+
+function getActiveWindowSolverCosts() {
+  if (typeof window === 'undefined' || !window || !window.__solverCosts || typeof window.__solverCosts !== 'object') {
+    return null;
+  }
+  const c = window.__solverCosts;
+  const sheetPrice = Math.max(0, Number(c.sheetPrice) || 0);
+  const cutPrice = Math.max(0, Number(c.cutPrice) || 0);
+  const remnantCreditPerM2 = Math.max(0, Number(c.remnantCreditPerM2) || 0);
+  const remnantValuePct = Math.max(0, Math.min(100, Number(c.remnantValuePct) || 0));
+  const sawHourlyRate = Math.max(0, Number(c.sawHourlyRate) || 0);
+  if (sheetPrice <= 0 && cutPrice <= 0 && remnantCreditPerM2 <= 0 && remnantValuePct <= 0 && sawHourlyRate <= 0) {
+    return null;
+  }
+  return {
+    sheetPriceMode: c.sheetPriceMode === 'm2' ? 'm2' : 'sheet',
+    sheetPrice,
+    cutPriceMode: c.cutPriceMode === 'sheet' ? 'sheet' : 'cut_m',
+    cutPrice,
+    remnantCreditPerM2,
+    remnantValuePct,
+    sawHourlyRate,
+    currency: c.currency ? String(c.currency) : 'PLN'
+  };
+}
+
+function formatDurationCompactPL(seconds) {
+  const s = Math.max(0, Math.round(Number(seconds) || 0));
+  if (s < 60) return `~${s} s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return rem > 0 ? `~${m} min ${rem} s` : `~${m} min`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return remM > 0 ? `~${h} godz ${remM} min` : `~${h} godz`;
+}
+
 function canUseSolverWorker() {
   return typeof Worker === 'function'
     && typeof Blob === 'function'
@@ -3125,6 +3246,7 @@ function buildOptimizationSummaryMetricsCacheKey(result, sheetsList, skipped, or
     escapeOptimizationCacheKeyPart(optimizationTargetName),
     escapeOptimizationCacheKeyPart(getCutAlgorithmMode()),
     escapeOptimizationCacheKeyPart(getFirstCutDirection()),
+    `${Math.round(Number(usableWasteMinW) || 0)}x${Math.round(Number(usableWasteMinH) || 0)}:${autoWorkshopThresholds ? 1 : 0}`,
     skipped,
     originalCount,
     sheetsList.length,
@@ -6865,10 +6987,27 @@ function compareCarpenterPreference(reference, candidate) {
   const candCoh = (typeof computeResultFamilyCohesionMetrics === 'function')
     ? computeResultFamilyCohesionMetrics(candidate)
     : { orientationSplits: 0, familyBandSplits: 0, wasteCount: 0 };
+  const refSheet = reference && Array.isArray(reference.sheets) && reference.sheets[0];
+  const candSheet = candidate && Array.isArray(candidate.sheets) && candidate.sheets[0];
+  const refArea = Math.max(
+    refSheet ? (Number(refSheet.sheetW) || 0) * (Number(refSheet.sheetH) || 0) : 0,
+    candSheet ? (Number(candSheet.sheetW) || 0) * (Number(candSheet.sheetH) || 0) : 0,
+    0
+  );
+  const wasteEps = refArea > 0 ? Math.max(100.0, Math.min(12000.0, refArea * 0.0015)) : 100.0;
+  const hasCycleFn = typeof computeSolutionCycleTimeSec === 'function';
+  const refCycle = hasCycleFn ? computeSolutionCycleTimeSec(reference) : 0;
+  const candCycle = hasCycleFn ? computeSolutionCycleTimeSec(candidate) : 0;
+
   const comparisons = [
     [cand.panelSawPenalty - ref.panelSawPenalty, 0.01],
     [cand.nonStrictSheetCount - ref.nonStrictSheetCount, 0.5],
     [ref.strictSheetCount - cand.strictSheetCount, 0.5],
+    [candCycle - refCycle, 2.5],
+    [cand.directionChanges - ref.directionChanges, 0.5],
+    [cand.setups - ref.setups, 0.5],
+    [cand.cutSteps - ref.cutSteps, 0.5],
+    [cand.cutLengthMm - ref.cutLengthMm, 1.0],
     [candCoh.orientationSplits - refCoh.orientationSplits, 0.5],
     [candCoh.familyBandSplits - refCoh.familyBandSplits, 0.5],
     [cand.workshopNegative - ref.workshopNegative, 0.01],
@@ -6876,15 +7015,11 @@ function compareCarpenterPreference(reference, candidate) {
     [cand.stripMixPenalty - ref.stripMixPenalty, 0.01],
     [ref.stripPurityScore - cand.stripPurityScore, 0.01],
     [cand.orientationMixPenalty - ref.orientationMixPenalty, 0.01],
-    [cand.setups - ref.setups, 0.5],
-    [cand.directionChanges - ref.directionChanges, 0.5],
-    [cand.cutSteps - ref.cutSteps, 0.5],
-    [cand.cutLengthMm - ref.cutLengthMm, 1.0],
     [ref.concentrationScore - cand.concentrationScore, 0.01],
     [ref.seriesScore - cand.seriesScore, 0.01],
     [ref.remnantScore - cand.remnantScore, 0.01],
-    [cand.wasteArea - ref.wasteArea, 100.0],
-    [cand.scrapArea - ref.scrapArea, 100.0]
+    [cand.wasteArea - ref.wasteArea, wasteEps],
+    [cand.scrapArea - ref.scrapArea, wasteEps]
   ];
   for (const [diff, threshold] of comparisons) {
     if (Math.abs(diff) > threshold) return diff < 0 ? 1 : -1;
@@ -7135,9 +7270,23 @@ function compareStrict2StageResults(a, b) {
   const lenA = a.totalCutLengthMm || 0;
   const lenB = b.totalCutLengthMm || 0;
 
+  const usableAreaA = (typeof a.totalUsableArea === 'number') ? a.totalUsableArea : 0;
+  const usableAreaB = (typeof b.totalUsableArea === 'number') ? b.totalUsableArea : 0;
+  const cycleSecA = (typeof computeSolutionCycleTimeSec === 'function') ? computeSolutionCycleTimeSec(a) : 0;
+  const cycleSecB = (typeof computeSolutionCycleTimeSec === 'function') ? computeSolutionCycleTimeSec(b) : 0;
+
+  const getRefSheetArea = (res) => {
+    const first = res && Array.isArray(res.sheets) && res.sheets[0];
+    if (!first) return 0;
+    return Math.max(0, (Number(first.sheetW) || 0) * (Number(first.sheetH) || 0));
+  };
+  const refSheetArea = Math.max(getRefSheetArea(a), getRefSheetArea(b), 100000);
+  // Tolerancja względna: 0.15% pola arkusza (np. ~87 cm² dla płyty 2800×2070), w przedziale [100, 12000] mm².
+  // Eliminuje „sieczkę dla 2 cm²” przy zachowaniu wysokiej czułości na realny odpad.
   const EPS_COUNT = 0.5;
-  const EPS_AREA = 100.0; // 1 cm²
-  const EPS_LEN = 1.0;    // 1 mm
+  const EPS_AREA = Math.max(100.0, Math.min(12000.0, refSheetArea * 0.0015));
+  const EPS_LEN = Math.max(1.0, Math.min(8.0, Math.sqrt(refSheetArea) * 0.002));
+  const EPS_CYCLE_SEC = 2.5;
   const EPS_SCORE = 0.01;
 
   const preferLower = (valueA, valueB, eps = 0) => {
@@ -7155,21 +7304,22 @@ function compareStrict2StageResults(a, b) {
 
   if (target === 'sheets') {
     const targetWinner = preferLower(sheetsA, sheetsB, EPS_COUNT)
+      || preferLower(scrapA, scrapB, EPS_AREA)
+      || preferLower(wasteA, wasteB, EPS_AREA)
+      || preferHigher(largestSingleRemnantAreaA, largestSingleRemnantAreaB, EPS_AREA)
+      || preferHigher(closedSheetsA, closedSheetsB, EPS_COUNT)
       || preferHigher(firstSheetUsedA, firstSheetUsedB, EPS_AREA)
       || preferHigher(firstSheetCountA, firstSheetCountB, EPS_COUNT)
       || preferHigher(firstSheetFillA, firstSheetFillB, EPS_SCORE)
-      || preferHigher(closedSheetsA, closedSheetsB, EPS_COUNT)
-      || preferLower(scrapA, scrapB, EPS_AREA)
-      || preferLower(wasteA, wasteB, EPS_AREA)
       || preferLower(orientSplitsA, orientSplitsB, EPS_COUNT)
       || preferLower(bandSplitsA, bandSplitsB, EPS_COUNT)
       || preferLower(wasteCountA, wasteCountB, EPS_COUNT)
-      || preferHigher(largestSingleRemnantAreaA, largestSingleRemnantAreaB, EPS_AREA)
       || preferHigher(remnantA, remnantB, EPS_SCORE)
       || preferLower(fragmentationA, fragmentationB, EPS_SCORE)
       || preferLower(spreadA, spreadB, EPS_SCORE)
       || preferLower(underfillA, underfillB, EPS_SCORE)
       || preferLower(tailFillA, tailFillB, EPS_SCORE)
+      || preferLower(cycleSecA, cycleSecB, EPS_CYCLE_SEC)
       || preferLower(setupsA, setupsB, EPS_COUNT)
       || preferLower(directionA, directionB, EPS_COUNT)
       || preferLower(stepsA, stepsB, EPS_COUNT)
@@ -7182,9 +7332,15 @@ function compareStrict2StageResults(a, b) {
   }
 
   if (target === 'production') {
+    // Cel „Produkcja (cięcie)”: realne metryki czasu maszyny i liczby operacji stoją PRZED heurystykami spójności.
     const targetWinner = preferLower(sheetsA, sheetsB, EPS_COUNT)
+      || preferLower(cycleSecA, cycleSecB, EPS_CYCLE_SEC)
+      || preferLower(directionA, directionB, EPS_COUNT)
+      || preferLower(setupsA, setupsB, EPS_COUNT)
+      || preferLower(stepsA, stepsB, EPS_COUNT)
       || preferLower(orientSplitsA, orientSplitsB, EPS_COUNT)
       || preferLower(bandSplitsA, bandSplitsB, EPS_COUNT)
+      || preferLower(lenA, lenB, EPS_LEN)
       || preferLower(panelSawA, panelSawB, EPS_SCORE)
       || preferHigher(strictCountA, strictCountB, EPS_COUNT)
       || preferLower(nonStrictA, nonStrictB, EPS_COUNT)
@@ -7205,10 +7361,6 @@ function compareStrict2StageResults(a, b) {
       || preferLower(varietyA, varietyB, EPS_SCORE)
       || preferHigher(seriesA, seriesB, EPS_SCORE)
       || preferLower(wasteCountA, wasteCountB, EPS_COUNT)
-      || preferLower(setupsA, setupsB, EPS_COUNT)
-      || preferLower(directionA, directionB, EPS_COUNT)
-      || preferLower(stepsA, stepsB, EPS_COUNT)
-      || preferLower(lenA, lenB, EPS_LEN)
       || preferLower(scrapA, scrapB, EPS_AREA)
       || preferLower(wasteA, wasteB, EPS_AREA)
       || preferLower(spreadA, spreadB, EPS_SCORE)
@@ -7232,13 +7384,15 @@ function compareStrict2StageResults(a, b) {
     const targetWinner = preferLower(sheetsA, sheetsB, EPS_COUNT)
       || preferLower(scrapA, scrapB, EPS_AREA)
       || preferLower(wasteA, wasteB, EPS_AREA)
+      || preferHigher(largestSingleRemnantAreaA, largestSingleRemnantAreaB, EPS_AREA)
+      || preferHigher(usableAreaA, usableAreaB, EPS_AREA)
       || preferLower(orientSplitsA, orientSplitsB, EPS_COUNT)
       || preferLower(bandSplitsA, bandSplitsB, EPS_COUNT)
       || preferLower(wasteCountA, wasteCountB, EPS_COUNT)
-      || preferHigher(largestSingleRemnantAreaA, largestSingleRemnantAreaB, EPS_AREA)
       || preferHigher(remnantA, remnantB, EPS_SCORE)
       || preferLower(fragmentationA, fragmentationB, EPS_SCORE)
       || preferLower(spreadA, spreadB, EPS_SCORE)
+      || preferLower(cycleSecA, cycleSecB, EPS_CYCLE_SEC)
       || preferHigher(firstSheetUsedA, firstSheetUsedB, EPS_AREA)
       || preferHigher(firstSheetCountA, firstSheetCountB, EPS_COUNT)
       || preferHigher(firstSheetFillA, firstSheetFillB, EPS_SCORE)
@@ -7259,17 +7413,20 @@ function compareStrict2StageResults(a, b) {
   }
 
   if (target === 'remnants') {
+    // Cel „Resztki użytkowe”: zachowuje spójność orientacji i rodzin, następnie maksymalizuje największą użyteczną resztkę (z progiem minW×minH) i jej krótki bok.
     const targetWinner = preferLower(sheetsA, sheetsB, EPS_COUNT)
       || preferLower(orientSplitsA, orientSplitsB, EPS_COUNT)
       || preferLower(bandSplitsA, bandSplitsB, EPS_COUNT)
       || preferHigher(largestSingleRemnantAreaA, largestSingleRemnantAreaB, EPS_AREA)
       || preferHigher(largestSingleRemnantShortA, largestSingleRemnantShortB, EPS_LEN)
+      || preferHigher(usableAreaA, usableAreaB, EPS_AREA)
       || preferLower(wasteCountA, wasteCountB, EPS_COUNT)
       || preferLower(fragmentationA, fragmentationB, EPS_SCORE)
       || preferLower(spreadA, spreadB, EPS_SCORE)
       || preferHigher(remnantA, remnantB, EPS_SCORE)
       || preferLower(scrapA, scrapB, EPS_AREA)
       || preferLower(wasteA, wasteB, EPS_AREA)
+      || preferLower(cycleSecA, cycleSecB, EPS_CYCLE_SEC)
       || preferLower(stripMixA, stripMixB, EPS_SCORE)
       || preferLower(orientationMixA, orientationMixB, EPS_SCORE)
       || preferHigher(stripPurityA, stripPurityB, EPS_SCORE)
@@ -13584,11 +13741,15 @@ function moveItemToWaste(sourceSheet, targetSheet, candidate, kerf) {
 function buildSolverRunOptions(options = {}, preserveExistingLayoutOnSheetAdd = false) {
   const source = options || {};
   const solverOptions = {};
-  ['mode', 'profile', 'optimizationMode', 'silent'].forEach(key => {
+  ['mode', 'profile', 'optimizationMode', 'silent', 'costs', 'machineModel', 'stackCutting'].forEach(key => {
     if (Object.prototype.hasOwnProperty.call(source, key) && source[key] !== undefined) {
       solverOptions[key] = source[key];
     }
   });
+  if (!solverOptions.costs && typeof getActiveWindowSolverCosts === 'function') {
+    const winCosts = getActiveWindowSolverCosts();
+    if (winCosts) solverOptions.costs = winCosts;
+  }
   if (preserveExistingLayoutOnSheetAdd) solverOptions.preserveExistingLayoutOnSheetAdd = true;
   return solverOptions;
 }
@@ -14395,11 +14556,23 @@ async function calculate(options = {}){
   const rawTrimScalar = parseDim(el('sheetTrim')?.value, sheetTrimMm);
   const activeEdgeThick = getEffectiveEdgeThicknessMm();
   const activeTrimPerEdge = getEffectiveTrimPerEdge(rawTrimScalar);
-  mergePanelSawWorkshopConfig({
+  const workshopOverrides = {
     sheetTrimMm: rawTrimScalar,
     sheetTrimPerEdge: activeTrimPerEdge,
     sheetEdgeThicknessMm: activeEdgeThick
-  });
+  };
+  if (typeof window !== 'undefined' && window) {
+    if (Number.isFinite(Number(window.__usableWasteMinW)) && Number(window.__usableWasteMinW) > 0) {
+      workshopOverrides.usableWasteMinW = Number(window.__usableWasteMinW);
+    }
+    if (Number.isFinite(Number(window.__usableWasteMinH)) && Number(window.__usableWasteMinH) > 0) {
+      workshopOverrides.usableWasteMinH = Number(window.__usableWasteMinH);
+    }
+    if (typeof window.__autoWorkshopThresholds === 'boolean') {
+      workshopOverrides.autoWorkshopThresholds = window.__autoWorkshopThresholds;
+    }
+  }
+  mergePanelSawWorkshopConfig(workshopOverrides);
   // Kompensacja grubości okleiny bezpośrednio na wejściu packera (zachowuje oryginalne wymiary netto w UI)
   const solverItems = applyEdgeCompensationToItems(items, activeEdgeThick);
 
@@ -14641,6 +14814,13 @@ function summarizeOptimizationResult(result, originalSheetsCount) {
     totalSetups,
     totalDirectionChanges,
     totalCutLengthMm,
+    estimatedCycleTimeSec: estimateSawCycleTimeSeconds({
+      cutLengthMm: totalCutLengthMm,
+      steps: totalCutSteps,
+      setups: totalSetups,
+      directionChanges: totalDirectionChanges,
+      sheetCount: sheetsList.length
+    }),
     totalWasteFragmentationPenalty,
     totalUnderfilledSheetPenalty,
     totalUniqueStripSizes: shop.uniqueStripSizes,
@@ -15743,7 +15923,9 @@ function solveExact1DStripKnapsack(candidates, capacityMm, kerfMm, options = {})
 // Addytywny przebieg wieloarkuszowy (Gilmore-Gomory / exact 1D strip knapsack DP)
 // dla jednolitych arkuszy i zleceń z powtarzającymi się formatkami.
 // Nigdy nie pogarsza wyniku — konkuruje z głównym solverem przez compareStrict2StageResults.
-function runExactPatternMultiSheetPass(itemsToPlace, sheetTypes, kerf, trimMm, deadlineMs) {
+function runExactPatternMultiSheetPass(itemsToPlace, sheetTypes, kerf, trimMm, deadlineMs, solverContext = {}) {
+  const rawTarget = (solverContext && solverContext.target) || (typeof getOptimizationTarget === 'function' ? getOptimizationTarget() : 'waste');
+  const activeTarget = typeof normalizeOptimizationTarget === 'function' ? normalizeOptimizationTarget(rawTarget) : String(rawTarget || 'waste');
   if (!Array.isArray(itemsToPlace) || itemsToPlace.length < 12) return null;
   if (!Array.isArray(sheetTypes) || sheetTypes.length < 2) return null;
   if (typeof deadlineMs === 'number' && isSolverTimeBudgetExpired(deadlineMs)) return null;
@@ -15875,7 +16057,17 @@ function runExactPatternMultiSheetPass(itemsToPlace, sheetTypes, kerf, trimMm, d
         }
         const effectiveBandH = roundDim(maxActualAcross);
         const effBandArea = Math.max(1, effectiveBandH * stripCapMm);
-        const score = (solved.totalValue / effBandArea) * 100 + (filledArea / bandArea) * 20;
+        let targetStripAdj = 0;
+        if (activeTarget === 'production') {
+          const distinctInStrip = solved.selected.length;
+          const totalInStrip = solved.selected.reduce((acc, s) => acc + s.count, 0);
+          // Premia za powtarzalność i jednorodność pasa (mniej przezbrojeń i cięć)
+          targetStripAdj = (totalInStrip > 0 ? (1 - (distinctInStrip - 1) / Math.max(1, totalInStrip)) * 12 : 0);
+        } else if (activeTarget === 'remnants') {
+          const bandWasteRatio = Math.max(0, 1 - filledArea / effBandArea);
+          targetStripAdj = -bandWasteRatio * 10;
+        }
+        const score = (solved.totalValue / effBandArea) * 100 + (filledArea / bandArea) * 20 + targetStripAdj;
         if (score > bestStripScore) {
           bestStripScore = score;
           bestStrip = {
@@ -16811,11 +17003,14 @@ function solveSimplexLP(c, A_dem, b_dem, A_cap = [], b_cap = [], options = {}) {
 // - Obsługuje JEDNOLITE oraz MIESZANE wymiary płyt (z limitem dostępnych sztuk stock_t)
 // - Obsługuje do 64 unikalnych grup formatek (zamiast 16/24)
 // - Zwraca rozwiązanie całkowitoliczbowe (LP floor-rounding + domknięcie reszt) oraz ścisłe dolne ograniczenie LP (L_LP)
-function runLpColumnGenerationMultiSheetPass(itemsToPlace, sheetTypes, kerf, trimMm, deadlineMs) {
+function runLpColumnGenerationMultiSheetPass(itemsToPlace, sheetTypes, kerf, trimMm, deadlineMs, solverContext = {}) {
   if (!Array.isArray(itemsToPlace) || itemsToPlace.length < 6) return null;
   if (!Array.isArray(sheetTypes) || sheetTypes.length < 2) return null;
   if (typeof deadlineMs === 'number' && isSolverTimeBudgetExpired(deadlineMs)) return null;
 
+  const rawTarget = (solverContext && solverContext.target) || (typeof getOptimizationTarget === 'function' ? getOptimizationTarget() : 'waste');
+  const activeTarget = typeof normalizeOptimizationTarget === 'function' ? normalizeOptimizationTarget(rawTarget) : String(rawTarget || 'waste');
+  const ctxCosts = (solverContext && solverContext.costs && typeof solverContext.costs === 'object') ? solverContext.costs : null;
   const trim = roundDim(Math.max(0, Number(trimMm) || 0));
   const k = roundDim(Math.max(0, Number(kerf) || 0));
 
@@ -16830,7 +17025,16 @@ function runLpColumnGenerationMultiSheetPass(itemsToPlace, sheetTypes, kerf, tri
     if (uw <= 0 || uh <= 0) continue;
     const tKey = `${sw}x${sh}`;
     if (!sheetTypeMap.has(tKey)) {
-      sheetTypeMap.set(tKey, { key: tKey, sw, sh, usableW: uw, usableH: uh, stock: 0, templates: [], cost: 1 + (sw * sh) * 1e-10 });
+      const areaM2 = (sw * sh) / 1000000;
+      let baseSheetCost = 1 + (sw * sh) * 1e-10;
+      if (ctxCosts && Number(ctxCosts.sheetPrice) > 0) {
+        baseSheetCost = ctxCosts.sheetPriceMode === 'm2'
+          ? Math.max(0.01, areaM2 * Number(ctxCosts.sheetPrice))
+          : Math.max(0.01, Number(ctxCosts.sheetPrice) + (sw * sh) * 1e-10);
+      } else if (activeTarget === 'waste' || activeTarget === 'remnants') {
+        baseSheetCost = 1 + areaM2 * 0.05;
+      }
+      sheetTypeMap.set(tKey, { key: tKey, sw, sh, usableW: uw, usableH: uh, stock: 0, templates: [], cost: baseSheetCost });
     }
     const entry = sheetTypeMap.get(tKey);
     entry.stock += 1;
@@ -16927,9 +17131,23 @@ function runLpColumnGenerationMultiSheetPass(itemsToPlace, sheetTypes, kerf, tri
           const solved = solveExact1DStripKnapsack(dpCands, stripCapMm, k, { maxCells: 3200 });
           if (solved && !solved.exact) allPricingCallsExact = false;
           if (!solved || solved.selected.length === 0) continue;
-          const metric = strategyMode === 'value'
+          const baseMetric = strategyMode === 'value'
             ? solved.totalValue
             : (solved.totalValue / Math.max(1, bandSizeMm + k));
+          let targetFactor = 1;
+          if (activeTarget === 'production') {
+            const distinctInStrip = solved.selected.length;
+            const totalInStrip = solved.selected.reduce((acc, s) => acc + s.count, 0);
+            // Lekki bonus dla jednorodnych pasów (mniej przestawień przykładnicy)
+            targetFactor = 1 + (totalInStrip > 1 ? ((totalInStrip - distinctInStrip) / totalInStrip) * 0.08 : 0);
+          } else if (activeTarget === 'remnants') {
+            const usedAlong = solved.selected.reduce((acc, s) => acc + s.count * (s.ref.chosen.sizeAlong + k), 0) - k;
+            const leftoverAlong = Math.max(0, stripCapMm - usedAlong);
+            const minRem = Math.min(Math.max(0, Number(usableWasteMinW) || 80), Math.max(0, Number(usableWasteMinH) || 300));
+            // Kara za wąski pasek resztkowy poniżej progu magazynowego
+            if (leftoverAlong > 5 && leftoverAlong < minRem) targetFactor = 0.96;
+          }
+          const metric = baseMetric * targetFactor;
           if (!bestStrip || metric > bestStrip.metric + 1e-7 || (Math.abs(metric - bestStrip.metric) <= 1e-7 && solved.totalValue > bestStrip.totalValue + 1e-7)) {
             bestStrip = { bandSizeMm, selected: solved.selected, totalValue: solved.totalValue, metric };
           }
@@ -17283,7 +17501,9 @@ function createSeededPrng(seedInput) {
 // Gilmore–Gomory / Dual-Price Column Generation w czystym JS (działa offline i bez zależności zewnętrznych).
 // Rozwiązuje ciąg iteracji dualnych (mnożnikowe aktualizowanie cen cieniów π_g dla grup formatek),
 // aby wyeliminować "zagłodzenie" końcowych płyt i mieszać trudne duże formatki z małymi wypełniaczami.
-function runColumnGenerationMultiSheetPass(itemsToPlace, sheetTypes, kerf, trimMm, deadlineMs) {
+function runColumnGenerationMultiSheetPass(itemsToPlace, sheetTypes, kerf, trimMm, deadlineMs, solverContext = {}) {
+  const rawTarget = (solverContext && solverContext.target) || (typeof getOptimizationTarget === 'function' ? getOptimizationTarget() : 'waste');
+  const activeTarget = typeof normalizeOptimizationTarget === 'function' ? normalizeOptimizationTarget(rawTarget) : String(rawTarget || 'waste');
   if (!Array.isArray(itemsToPlace) || itemsToPlace.length < 8) return null;
   if (!Array.isArray(sheetTypes) || sheetTypes.length < 2) return null;
   if (typeof deadlineMs === 'number' && isSolverTimeBudgetExpired(deadlineMs)) return null;
@@ -17395,7 +17615,19 @@ function runColumnGenerationMultiSheetPass(itemsToPlace, sheetTypes, kerf, trimM
         if (dpCands.length === 0) continue;
         const solved = solveExact1DStripKnapsack(dpCands, stripCapMm, k, { maxCells: 3200 });
         if (!solved || solved.selected.length === 0) continue;
-        const density = solved.totalValue / Math.max(1, bandSizeMm + k);
+        const baseDensity = solved.totalValue / Math.max(1, bandSizeMm + k);
+        let densityFactor = 1;
+        if (activeTarget === 'production') {
+          const distinctInStrip = solved.selected.length;
+          const totalInStrip = solved.selected.reduce((acc, s) => acc + s.count, 0);
+          densityFactor = 1 + (totalInStrip > 1 ? ((totalInStrip - distinctInStrip) / totalInStrip) * 0.1 : 0);
+        } else if (activeTarget === 'remnants') {
+          const usedAlong = solved.selected.reduce((acc, s) => acc + s.count * (s.ref.chosen.sizeAlong + k), 0) - k;
+          const leftoverAlong = Math.max(0, stripCapMm - usedAlong);
+          const minRem = Math.min(Math.max(0, Number(usableWasteMinW) || 80), Math.max(0, Number(usableWasteMinH) || 300));
+          if (leftoverAlong > 5 && leftoverAlong < minRem) densityFactor = 0.95;
+        }
+        const density = baseDensity * densityFactor;
         if (!bestStrip || density > bestStrip.density + 1e-6 || (Math.abs(density - bestStrip.density) <= 1e-6 && solved.totalValue > bestStrip.totalValue)) {
           bestStrip = { bandSizeMm, selected: solved.selected, totalValue: solved.totalValue, density };
         }
@@ -17609,7 +17841,26 @@ function runAlnsMultiSheetImprovement(baseResult, allItems, allSheetTypes, kerf,
     return weights.length - 1;
   };
 
-  const temperatureStart = Math.max(1000, (current.totalWasteArea || 100000) * 0.04);
+  const computeAlnsEnergy = (res) => {
+    if (!res) return Infinity;
+    const waste = Number(res.totalWasteArea) || 0;
+    if (packTarget === 'production') {
+      const cycle = (typeof computeSolutionCycleTimeSec === 'function') ? computeSolutionCycleTimeSec(res, options && options.machineModel) : 0;
+      return cycle * 1500 + waste * 0.15;
+    }
+    if (packTarget === 'remnants') {
+      const largestArea = Number(res.largestUsableRemnantArea) || 0;
+      const largestShort = Number(res.largestUsableRemnantShortSide) || 0;
+      const usableArea = Number(res.totalUsableArea) || 0;
+      return waste - (largestArea * 0.65) - (usableArea * 0.25) - (largestShort * 120);
+    }
+    return waste;
+  };
+
+  const baseEnergyAbs = Math.max(25000, Math.abs(computeAlnsEnergy(current)));
+  const temperatureStart = packTarget === 'production'
+    ? Math.max(2000, baseEnergyAbs * 0.06)
+    : Math.max(1000, (current.totalWasteArea || 100000) * 0.045);
   const cooling = 0.86;
 
   for (let iter = 0; iter < maxIterations; iter++) {
@@ -17625,12 +17876,16 @@ function runAlnsMultiSheetImprovement(baseResult, allItems, allSheetTypes, kerf,
       const area = (sh.sheetW || 0) * (sh.sheetH || 0);
       const used = (Array.isArray(sh.rects) ? sh.rects : []).reduce((s, r) => s + (r.w || 0) * (r.h || 0), 0);
       const util = area > 0 ? used / area : 1;
-      return { idx, util, waste: Math.max(0, area - used) };
-    }).sort((a, b) => a.util - b.util || b.waste - a.waste);
+      const cuts = (sh.cutPlan && Array.isArray(sh.cutPlan.steps)) ? sh.cutPlan.steps.length : 0;
+      return { idx, util, waste: Math.max(0, area - used), cuts };
+    }).sort((a, b) => {
+      if (packTarget === 'production') return (b.cuts - a.cuts) || (a.util - b.util);
+      return (a.util - b.util) || (b.waste - a.waste);
+    });
 
     let removedSet = new Set();
     if (dIdx === 0) {
-      // Najgorsze 2 płyty pod względem wykorzystania
+      // Najgorsze 2 płyty pod względem celu
       removedSet.add(stats[0].idx);
       removedSet.add(stats[1].idx);
     } else if (dIdx === 1) {
@@ -17737,11 +17992,11 @@ function runAlnsMultiSheetImprovement(baseResult, allItems, allSheetTypes, kerf,
       continue;
     }
 
-    // Kontrolowana akceptacja Simulated Annealing (tylko przy równej liczbie pominiętych i płyt)
+    // Kontrolowana akceptacja Simulated Annealing dostrojona do aktywnego celu (production / remnants / waste / sheets)
     if (candSkipped === (current.skipped || 0) && candidate.sheets.length === current.sheets.length) {
       const temp = temperatureStart * Math.pow(cooling, iter);
-      const deltaWaste = (candidate.totalWasteArea || 0) - (current.totalWasteArea || 0);
-      if (deltaWaste > 0 && temp > 1 && rng() < Math.exp(-deltaWaste / temp)) {
+      const deltaEnergy = computeAlnsEnergy(candidate) - computeAlnsEnergy(current);
+      if (deltaEnergy > 0 && temp > 1 && rng() < Math.exp(-deltaEnergy / temp)) {
         current = candidate;
         destroyWeights[dIdx] += 0.8;
         repairWeights[rIdx] += 0.8;
@@ -17752,7 +18007,7 @@ function runAlnsMultiSheetImprovement(baseResult, allItems, allSheetTypes, kerf,
   return best;
 }
 
-// Kalkulator rzeczywistego kosztu ekonomicznego rozwiązania (materiał + cięcie - kredyt za użyteczną resztkę)
+// Kalkulator rzeczywistego kosztu ekonomicznego rozwiązania (materiał + cięcie + czas piły - kredyt za użyteczną resztkę)
 function computeSolutionEconomicCost(result, costs = null) {
   const sheetsArr = (result && Array.isArray(result.sheets)) ? result.sheets : [];
   const skippedCount = Math.max(0, Number(result && result.skipped) || 0);
@@ -17765,16 +18020,24 @@ function computeSolutionEconomicCost(result, costs = null) {
   const cutPrice = hasExplicitCosts && Number.isFinite(Number(costs.cutPrice)) && Number(costs.cutPrice) >= 0
     ? Number(costs.cutPrice)
     : 0;
-  const remnantCreditPerM2 = hasExplicitCosts && Number.isFinite(Number(costs.remnantCreditPerM2)) && Number(costs.remnantCreditPerM2) >= 0
+  const remnantValuePct = hasExplicitCosts && Number.isFinite(Number(costs.remnantValuePct))
+    ? Math.max(0, Math.min(100, Number(costs.remnantValuePct)))
+    : 0;
+  const explicitRemnantCreditPerM2 = hasExplicitCosts && Number.isFinite(Number(costs.remnantCreditPerM2)) && Number(costs.remnantCreditPerM2) >= 0
     ? Number(costs.remnantCreditPerM2)
+    : 0;
+  const sawHourlyRate = hasExplicitCosts && Number.isFinite(Number(costs.sawHourlyRate)) && Number(costs.sawHourlyRate) >= 0
+    ? Number(costs.sawHourlyRate)
     : 0;
 
   let materialCost = 0;
+  let totalSheetAreaM2 = 0;
   let cutLengthM = 0;
   let usableRemnantAreaM2 = 0;
   for (const sh of sheetsArr) {
     if (!sh) continue;
     const areaM2 = (Math.max(0, Number(sh.sheetW) || 0) * Math.max(0, Number(sh.sheetH) || 0)) / 1000000;
+    totalSheetAreaM2 += areaM2;
     materialCost += sheetPriceMode === 'sheet' ? sheetPrice : (areaM2 * sheetPrice);
     if (sh.cutPlan && Array.isArray(sh.cutPlan.steps)) {
       for (const step of sh.cutPlan.steps) {
@@ -17791,7 +18054,14 @@ function computeSolutionEconomicCost(result, costs = null) {
       }
     }
   }
-  const cutCost = cutPriceMode === 'sheet' ? (sheetsArr.length * cutPrice) : (cutLengthM * cutPrice);
+  const effectiveSheetPricePerM2 = totalSheetAreaM2 > 0 ? (materialCost / totalSheetAreaM2) : (sheetPriceMode === 'm2' ? sheetPrice : 0);
+  const remnantCreditPerM2 = explicitRemnantCreditPerM2 > 0
+    ? explicitRemnantCreditPerM2
+    : (remnantValuePct > 0 ? effectiveSheetPricePerM2 * (remnantValuePct / 100) : 0);
+
+  const cycleTimeSec = (typeof computeSolutionCycleTimeSec === 'function') ? computeSolutionCycleTimeSec(result) : 0;
+  const machineTimeCost = sawHourlyRate > 0 ? (cycleTimeSec / 3600) * sawHourlyRate : 0;
+  const cutCost = (cutPriceMode === 'sheet' ? (sheetsArr.length * cutPrice) : (cutLengthM * cutPrice)) + machineTimeCost;
   const remnantCredit = usableRemnantAreaM2 * remnantCreditPerM2;
   const skippedPenalty = skippedCount * 1e6;
   const totalCost = Math.round((materialCost + cutCost - remnantCredit + skippedPenalty) * 100) / 100;
@@ -17800,6 +18070,8 @@ function computeSolutionEconomicCost(result, costs = null) {
     totalCost,
     materialCost: Math.round(materialCost * 100) / 100,
     cutCost: Math.round(cutCost * 100) / 100,
+    machineTimeCost: Math.round(machineTimeCost * 100) / 100,
+    cycleTimeSec,
     remnantCredit: Math.round(remnantCredit * 100) / 100,
     skippedCount,
     cutLengthM: Math.round(cutLengthM * 1000) / 1000,
@@ -18815,10 +19087,16 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
     console.log('Aktywny bezpiecznik wydajności: ograniczam warianty i ciężkie poprawki lokalne dla większego zlecenia.');
   }
 
+  const solverContextForPasses = {
+    target,
+    costs: (options && options.costs) || null,
+    machineModel: (options && options.machineModel) || null
+  };
+
   // Addytywny kandydat wieloarkuszowy: dokładny 1D Strip Knapsack DP (dla zleceń powtarzalnych, do 24 grup)
   if (!adaptiveHugeProblem && !isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
     try {
-      const exactPatternCandidate = runExactPatternMultiSheetPass(sortedItems, sortedSheets, kerf, effectiveTrimMm, optimizationDeadlineMs);
+      const exactPatternCandidate = runExactPatternMultiSheetPass(sortedItems, sortedSheets, kerf, effectiveTrimMm, optimizationDeadlineMs, solverContextForPasses);
       if (exactPatternCandidate) {
         exactPatternCandidate.requestedOptimizationMode = profile.requestedMode;
         exactPatternCandidate.resolvedOptimizationMode = profile.resolvedMode;
@@ -18835,7 +19113,7 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
   // Addytywny kandydat Gilmore–Gomory / Dual-Price Column Generation (czysty JS, działa też offline)
   if (!adaptiveHugeProblem && !isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
     try {
-      const cgCandidate = runColumnGenerationMultiSheetPass(sortedItems, sortedSheets, kerf, effectiveTrimMm, optimizationDeadlineMs);
+      const cgCandidate = runColumnGenerationMultiSheetPass(sortedItems, sortedSheets, kerf, effectiveTrimMm, optimizationDeadlineMs, solverContextForPasses);
       if (cgCandidate) {
         cgCandidate.requestedOptimizationMode = profile.requestedMode;
         cgCandidate.resolvedOptimizationMode = profile.resolvedMode;
@@ -18852,7 +19130,7 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
   // Addytywny kandydat LP Two-Phase Simplex Gilmore–Gomory (jednolite I mieszane pule arkuszy, do 64 grup)
   if (!adaptiveHugeProblem && !isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
     try {
-      const lpCandidate = runLpColumnGenerationMultiSheetPass(sortedItems, sortedSheets, kerf, effectiveTrimMm, optimizationDeadlineMs);
+      const lpCandidate = runLpColumnGenerationMultiSheetPass(sortedItems, sortedSheets, kerf, effectiveTrimMm, optimizationDeadlineMs, solverContextForPasses);
       if (lpCandidate) {
         lpCandidate.requestedOptimizationMode = profile.requestedMode;
         lpCandidate.resolvedOptimizationMode = profile.resolvedMode;
@@ -18995,33 +19273,57 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
     }
   }
 
-  // 3-stopniowy kandydat Head-Cut (Z-cut): jeśli obecny najlepszy wynik używa >= 2 płyt mimo L0 == 1
-  // (lub ma pominięte formatki), sprawdź jednopłytowy podział ortogonalnym cięciem głowicowym.
+  // 3-stopniowy kandydat Head-Cut (Z-cut) — teraz również dla zleceń wielopłytowych (poza ścisłym strict-2stage)!
   if (
     !panelSawStrict2Stage &&
     !adaptiveHugeProblem &&
     !isSolverTimeBudgetExpired(optimizationDeadlineMs) &&
     sortedItems.length >= 4 &&
-    sortedItems.length <= 28 &&
-    lowerBounds.lowerBoundSheets === 1 &&
-    sortedSheets.length >= 1 &&
-    (!bestResult || (bestResult.skipped || 0) > 0 || (bestResult.usedSheetsCount || 0) > 1)
+    sortedItems.length <= 60 &&
+    sortedSheets.length >= 1
   ) {
     try {
-      const targetSheet = sortedSheets[0];
-      const hc = headCutGuillotinePack(sortedItems, targetSheet.w, targetSheet.h, kerf, { target });
-      if (hc && Array.isArray(hc.sheets) && hc.sheets.length === 1 && (hc.skipped || 0) === 0) {
-        const hcSheet = hc.sheets[0];
+      let remItems = sortedItems.slice();
+      const hcSheets = [];
+      for (let si = 0; si < sortedSheets.length && remItems.length > 0; si++) {
+        if (isSolverTimeBudgetExpired(optimizationDeadlineMs)) break;
+        const targetSheet = sortedSheets[si];
+        if (!targetSheet || !(targetSheet.w > 0) || !(targetSheet.h > 0)) continue;
+        let singlePacked = null;
+        if (remItems.length >= 2 && remItems.length <= 28) {
+          singlePacked = headCutGuillotinePack(remItems, targetSheet.w, targetSheet.h, kerf, { target });
+        }
+        if ((!singlePacked || !Array.isArray(singlePacked.sheets) || singlePacked.sheets.length === 0) && typeof cutlistGuillotinePack === 'function') {
+          singlePacked = cutlistGuillotinePack(remItems, targetSheet.w, targetSheet.h, kerf, {
+            maxSheets: 1,
+            firstCutDirection: getFirstCutDirection(),
+            target
+          });
+        }
+        if (!singlePacked || !Array.isArray(singlePacked.sheets) || singlePacked.sheets.length === 0) continue;
+        const hcSheet = singlePacked.sheets[0];
+        if (!hcSheet || !Array.isArray(hcSheet.rects) || hcSheet.rects.length === 0) continue;
+        calculateWastes(hcSheet, kerf);
+        rebuildCutPlanFromLayout(hcSheet);
+        if (validateSheetPhysicalFeasibility(hcSheet, kerf, { requireGuillotinePlan: true }).length > 0) continue;
         if (targetSheet.id != null) hcSheet.sourceSheetId = targetSheet.id;
         if (targetSheet.name) hcSheet.sourceSheetName = targetSheet.name;
         if (targetSheet.type) hcSheet.sourceSheetType = targetSheet.type;
         hcSheet.sourceSheetDims = `${targetSheet.w}×${targetSheet.h}`;
+        hcSheets.push(hcSheet);
+        const placedIds = new Set(hcSheet.rects.map(r => r.id));
+        remItems = remItems.filter(it => !placedIds.has(it.id));
+      }
+      if (hcSheets.length > 0) {
         const hcNormalized = summarizeOptimizationResult({
-          sheets: [hcSheet],
-          skipped: 0,
-          searchKey: `head-cut-zcut|${hc.headCutAxis || 'auto'}`
+          sheets: hcSheets,
+          skipped: remItems.length,
+          searchKey: hcSheets.length === 1 ? 'head-cut-zcut|single' : 'head-cut-zcut|multi',
+          requestedOptimizationMode: profile.requestedMode,
+          resolvedOptimizationMode: profile.resolvedMode,
+          optimizationProfileName: profile.name
         }, sheetTypes.length);
-        hcNormalized.searchKey = `head-cut-zcut|${hc.headCutAxis || 'auto'}`;
+        hcNormalized.searchKey = hcSheets.length === 1 ? 'head-cut-zcut|single' : 'head-cut-zcut|multi';
         evaluatedCandidates.push(hcNormalized);
         bestResult = compareStrict2StageResults(bestResult, hcNormalized);
       }
@@ -19029,6 +19331,9 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
       recordSolverDiagnostic('head-cut-zcut', e);
     }
   }
+
+  const sheetsRefinementTarget = explicitDeepMode ? 10 : (profile.resolvedMode === 'fast' ? 4 : 6);
+  let optimalSheetHitCount = 0;
 
   for (const itemVariant of itemVariants) {
     if (bestResult && isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
@@ -19051,11 +19356,14 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
 
       evaluatedCandidates.push(normalized);
       bestResult = compareStrict2StageResults(bestResult, normalized);
-      // Early stopping: dla celu 'sheets' przerwij nadmiarowe restarty, jeśli osiągnęliśmy
-      // udowodnione dolne oszacowanie L0 bez pominiętych formatek.
-      if (sheetsTarget && bestResult && bestResult.skipped === 0 && lowerBounds.lowerBoundSheets > 0 && (bestResult.usedSheetsCount || 0) <= lowerBounds.lowerBoundSheets && evaluatedCandidates.length >= 2) {
-        provenOptimalEarlyStop = true;
-        break;
+      // Ulepszony early stopping: po osiągnięciu L0 przeszukaj jeszcze krótki budżet wariantów,
+      // aby wybrać lepszy układ wtórny (mniejszy odpad, większa resztka, mniej cięć).
+      if (sheetsTarget && bestResult && bestResult.skipped === 0 && lowerBounds.lowerBoundSheets > 0 && (bestResult.usedSheetsCount || 0) <= lowerBounds.lowerBoundSheets) {
+        optimalSheetHitCount += 1;
+        if (evaluatedCandidates.length >= sheetsRefinementTarget && optimalSheetHitCount >= 3) {
+          provenOptimalEarlyStop = true;
+          break;
+        }
       }
       if (bestResult && isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
         optimizationTimeBudgetReached = true;
@@ -19157,7 +19465,8 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
           iterations: alnsIterations,
           maxDurationMs: explicitDeepMode ? 3000 : (profile.resolvedMode === 'fast' ? 700 : 1500),
           timeBudgetDeadlineMs: optimizationDeadlineMs,
-          target
+          target,
+          machineModel: (options && options.machineModel) || null
         });
         if (alnsImproved) {
           bestResult = compareStrict2StageResults(bestResult, alnsImproved);
@@ -20771,8 +21080,55 @@ function updateSummary(options = {}){
     el('cutsCount').textContent = countCuts();
     
     let totalWastes = 0;
-    sheets.forEach(s => totalWastes += s.wastes.length);
+    let bestRemnantArea = 0;
+    let bestRemnantDims = { w: 0, h: 0 };
+    sheets.forEach(s => {
+      const ws = Array.isArray(s && s.wastes) ? s.wastes : [];
+      totalWastes += ws.length;
+      const la = computeLargestUsableRemnantArea(ws);
+      if (la > bestRemnantArea) {
+        bestRemnantArea = la;
+        bestRemnantDims = computeLargestUsableRemnantDims(ws);
+      }
+    });
     el('wasteCount').textContent = `${totalWastes} szt`;
+
+    const cycleRow = el('cycleTimeRow');
+    const cycleVal = el('cycleTimeVal');
+    if (cycleRow && cycleVal) {
+      if (sheets.length > 0 && typeof computeSolutionCycleTimeSec === 'function') {
+        const sec = computeSolutionCycleTimeSec({ sheets });
+        cycleVal.textContent = formatDurationCompactPL(sec);
+        cycleRow.style.display = '';
+      } else {
+        cycleRow.style.display = 'none';
+      }
+    }
+
+    const remRow = el('largestRemnantRow');
+    const remVal = el('largestRemnantVal');
+    if (remRow && remVal) {
+      if (bestRemnantArea > 0 && bestRemnantDims.w > 0 && bestRemnantDims.h > 0) {
+        remVal.textContent = `${Math.round(bestRemnantDims.w)}×${Math.round(bestRemnantDims.h)} mm`;
+        remRow.style.display = '';
+      } else {
+        remRow.style.display = 'none';
+      }
+    }
+
+    const costRow = el('economicCostRow');
+    const costVal = el('economicCostVal');
+    if (costRow && costVal) {
+      const activeCosts = (typeof getActiveWindowSolverCosts === 'function') ? getActiveWindowSolverCosts() : null;
+      if (sheets.length > 0 && activeCosts && typeof computeSolutionEconomicCost === 'function') {
+        const eco = computeSolutionEconomicCost({ sheets, skipped }, activeCosts);
+        costVal.textContent = `${eco.totalCost.toFixed(2)} ${eco.currency}`;
+        costVal.title = `Materiał: ${eco.materialCost.toFixed(2)} | Cięcie/piła: ${eco.cutCost.toFixed(2)} | Resztki: −${eco.remnantCredit.toFixed(2)}`;
+        costRow.style.display = '';
+      } else {
+        costRow.style.display = 'none';
+      }
+    }
   }
   updateSelectedSheetSummary();
 }
@@ -24558,6 +24914,40 @@ document.addEventListener('keydown', handleDocumentKeyDownForItemOptions, false)
       const next = setFirstCutDirection(dir);
       try { window.dispatchEvent(new CustomEvent('cutlist:updated', { detail: { source: 'first-cut-direction' } })); } catch (_) {}
       return next;
+    },
+    setWorkshopThresholds: function (thresholds) {
+      if (!thresholds || typeof thresholds !== 'object') return;
+      const overrides = {};
+      if (Number.isFinite(Number(thresholds.usableWasteMinW)) && Number(thresholds.usableWasteMinW) > 0) {
+        overrides.usableWasteMinW = Number(thresholds.usableWasteMinW);
+        window.__usableWasteMinW = overrides.usableWasteMinW;
+      }
+      if (Number.isFinite(Number(thresholds.usableWasteMinH)) && Number(thresholds.usableWasteMinH) > 0) {
+        overrides.usableWasteMinH = Number(thresholds.usableWasteMinH);
+        window.__usableWasteMinH = overrides.usableWasteMinH;
+      }
+      if (typeof thresholds.autoWorkshopThresholds === 'boolean') {
+        overrides.autoWorkshopThresholds = thresholds.autoWorkshopThresholds;
+        window.__autoWorkshopThresholds = overrides.autoWorkshopThresholds;
+      }
+      mergePanelSawWorkshopConfig(overrides);
+      if (sheets.length > 0) {
+        const kerfNow = parseDim(el('kerf') && el('kerf').value, 3);
+        sheets.forEach(sh => {
+          if (sh && Array.isArray(sh.wastes)) {
+            sh.wastes.forEach(w => {
+              if (w && !w.isTrimBorder) w.type = isUsableWasteDims(w.w, w.h) ? 'usable' : 'scrap';
+            });
+          } else if (sh) {
+            calculateWastes(sh, kerfNow);
+          }
+        });
+        updateSummary();
+      }
+    },
+    setSolverCosts: function (costs) {
+      window.__solverCosts = (costs && typeof costs === 'object') ? { ...costs } : null;
+      updateSummary();
     },
     addImportedItems: function (rows, replaceExisting) {
       if (!Array.isArray(rows) || rows.length === 0) return 0;
