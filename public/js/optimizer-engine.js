@@ -4097,7 +4097,10 @@ function setSheetGrain(dir) {
 
 function syncSheetGrainUI(){
   const sw = el('sheetGrainSwitch');
-  if(sw) sw.classList.toggle('on', !!sheetGrainEnabled);
+  if (sw) {
+    sw.classList.toggle('on', !!sheetGrainEnabled);
+    sw.setAttribute('aria-checked', sheetGrainEnabled ? 'true' : 'false');
+  }
   const sheetGrainOptions = el('sheetGrainOptions');
   if (sheetGrainOptions) sheetGrainOptions.style.display = sheetGrainEnabled ? 'block' : 'none';
   const grainInfoBox = el('grainInfoBox');
@@ -20786,29 +20789,30 @@ function drawPlaceholder(){
     recordSolverDiagnostic('drawSheet.userSelect', err);
   }
   
-  // PROFESJONALNE: Użyj tych samych zasad co drawSheet dla spójności
-  const container = svg.parentElement;
-  const containerWidth = container.clientWidth - 16;
-  const containerHeight = container.clientHeight - 16;
+  // PROFESJONALNE: Mierz rzeczywisty kontener .canvas-container (niezależnie od wrappera zoomu)
+  const container = (svg.closest && svg.closest('.canvas-container')) || svg.parentElement;
+  const cs = container && typeof getComputedStyle === 'function' ? getComputedStyle(container) : null;
+  const padX = cs ? (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0) : 16;
+  const padY = cs ? (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0) : 16;
+  const containerWidth = Math.max(240, (container ? container.clientWidth : 0) - padX);
+  const containerHeight = Math.max(150, (container ? container.clientHeight : 0) - padY);
   
   // Dynamiczny viewBox dla placeholdera
-  const padding = 40;
   const svgWidth = containerWidth;
   const svgHeight = containerHeight;
   
   svg.setAttribute('viewBox', `0 0 ${svgWidth} ${svgHeight}`);
+  svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
   svg.style.width = '100%';
-  svg.style.height = 'auto';
+  svg.style.height = '100%';
   
-  // Tło na cały dostępny obszar
+  // Tło na cały dostępny obszar (bez podwójnej ramki wokół SVG)
   const bgRect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
   bgRect.setAttribute("x", 0);
   bgRect.setAttribute("y", 0);
   bgRect.setAttribute("width", svgWidth);
   bgRect.setAttribute("height", svgHeight);
-  bgRect.setAttribute("fill", "#f1f5f9");
-  bgRect.setAttribute("stroke", "#e2e8f0");
-  bgRect.setAttribute("stroke-width", 1);
+  bgRect.setAttribute("fill", "#f8fafc");
   svg.appendChild(bgRect);
   
   // Tekst na środku
@@ -20818,10 +20822,10 @@ function drawPlaceholder(){
   text.setAttribute("text-anchor", "middle");
   text.setAttribute("dominant-baseline", "middle");
   text.setAttribute("font-family", "Inter, sans-serif");
-  text.setAttribute("font-size", "14");
+  text.setAttribute("font-size", svgWidth < 320 ? "12" : "14");
   text.setAttribute("font-weight", "500");
-  text.setAttribute("fill", "#94a3b8");
-  text.textContent = 'Dodaj formatki i kliknij "Oblicz rozkrój"';
+  text.setAttribute("fill", "#64748b");
+  text.textContent = 'Dodaj formatki i kliknij „Oblicz rozkrój”';
   svg.appendChild(text);
 }
 
@@ -21116,10 +21120,13 @@ function drawSheet(sheet, targetSvg, isThumb, isExport){
   let scale, padding, svgWidth, svgHeight;
   
   if (!isThumb && !isExport) {
-    // Pobierz rzeczywiste wymiary kontenera
-    const container = svg.parentElement;
-    const containerWidth = container.clientWidth - 16;
-    const containerHeight = container.clientHeight - 16;
+    // Pobierz rzeczywiste wymiary kontenera .canvas-container (z bezpiecznym minimum dla ukrytych zakładek)
+    const container = (svg.closest && svg.closest('.canvas-container')) || svg.parentElement;
+    const cs = container && typeof getComputedStyle === 'function' ? getComputedStyle(container) : null;
+    const padX = cs ? (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0) : 16;
+    const padY = cs ? (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0) : 16;
+    const containerWidth = Math.max(240, (container ? container.clientWidth : 0) - padX);
+    const containerHeight = Math.max(150, (container ? container.clientHeight : 0) - padY);
     
     // Użyj profesjonalnej funkcji skalowania
     scale = calculateOptimalScale(sheet, { width: containerWidth, height: containerHeight });
@@ -21275,24 +21282,37 @@ function drawSheet(sheet, targetSvg, isThumb, isExport){
       }
       rectG.appendChild(strokeRect);
       
-      // Okleinowanie widoczne na wydruku tak samo jak na ekranie
-      drawSVGEdgeBanding(rectG, r, x, y, w, h);
+      // Okleinowanie proporcjonalne na bardzo małych formatkach, żeby nie zakrywało wymiaru
+      drawSVGEdgeBanding(rectG, r, x, y, w, h, 6);
       const placedEdges = getPlacedRectEdges(r);
+      const placedDims = getPlacedRectDisplayDims(r);
       
-      // PROFESJONALNE: Dynamiczne progi i rozmiary tekstu
+      // 4-poziomowy dobór etykiet: 2+2 -> 2+1/1+2 -> 1+1 -> środek (1 linia / 2 linie dla bardzo małych np. 100×80)
       const fontSize = calculateFontSize(scale, isExport);
-      const useEdgeLabels = w >= Math.max(66, fontSize * 5.0) && h >= Math.max(48, fontSize * 3.4);
+      const layout = resolvePartLabelLayout(w, h, placedDims.w, placedDims.h, {
+        bandW: 6,
+        edges: placedEdges,
+        maxEdgeFS: Math.min(fontSize, 12),
+        minDoubleFS: 8.0,
+        minSingleFS: 6.2
+      });
       
-      // Duże formatki: wymiary przy krawędziach odsunięte od okleiny + nazwa w środku.
-      // Małe/wąskie formatki: jeden czysty wyśrodkowany podpis W×H dopasowany do wnętrza.
-      if (useEdgeLabels) {
-        const edgeOpts = { bandW: 6, edges: placedEdges };
-        drawSVGDimensionsOnEdges(rectG, r, x, y, w, h, isExport, edgeOpts);
+      if (layout.mode === 'edges') {
+        drawSVGDimensionsOnEdges(rectG, r, x, y, w, h, isExport, {
+          bandW: 6,
+          edges: placedEdges,
+          layout
+        });
         if (r.name && w > 8 && h > 8) {
-          const edgeMetrics = getEdgeLabelLayoutMetrics(w, h, fontSize, edgeOpts);
-          const innerBox = getEdgeLabelInnerBox(x, y, w, h, fontSize, edgeMetrics);
-          const longSideBox = getLongSideNameBox(x, y, w, h, fontSize, edgeMetrics);
-          const nameFit = fitNameLabelInBox(r.name, innerBox, fontSize, Math.max(7, fontSize * 0.58), longSideBox);
+          const namePad = Math.max(1.5, layout.fontSize * 0.16);
+          const innerBox = {
+            x: x + layout.endL + namePad,
+            y: y + layout.endT + namePad,
+            w: w - layout.endL - layout.endR - namePad * 2,
+            h: h - layout.endT - layout.endB - namePad * 2
+          };
+          const longSideBox = (h > w && innerBox.h > innerBox.w * 1.15) ? innerBox : null;
+          const nameFit = fitNameLabelInBox(r.name, innerBox, Math.min(fontSize, layout.fontSize + 1), Math.max(6.5, Math.min(fontSize, layout.fontSize) * 0.65), longSideBox);
           if (nameFit) {
             const nameBox = nameFit.box || innerBox;
             const nameCx = nameBox.x + nameBox.w / 2;
@@ -21307,7 +21327,7 @@ function drawSheet(sheet, targetSvg, isThumb, isExport){
             nameText.setAttribute("font-weight", "600");
             nameText.setAttribute("fill", "#000");
             nameText.setAttribute("stroke", "rgba(255,255,255,0.92)");
-            nameText.setAttribute("stroke-width", Math.max(1.6, Math.min(3, nameFit.fontSize * 0.18)));
+            nameText.setAttribute("stroke-width", Math.max(1.4, Math.min(3, nameFit.fontSize * 0.18)));
             nameText.setAttribute("paint-order", "stroke");
             nameText.setAttribute("pointer-events", "none");
             if (nameFit.rotation) {
@@ -21324,6 +21344,8 @@ function drawSheet(sheet, targetSvg, isThumb, isExport){
           bandW: 6,
           preferredFontSize: Math.min(fontSize, 12),
           minFontSize: 5.5,
+          minMicroFontSize: 3.0,
+          allowMicro: true,
           showName: true
         });
       }
@@ -21525,23 +21547,23 @@ function drawSheet(sheet, targetSvg, isThumb, isExport){
 }
 
 
+function getEffectiveEdgeBandWidth(w, h, baseBandW = 6) {
+  const base = Math.max(0, Number(baseBandW) || 0);
+  if (base <= 0) return 0;
+  const minSide = Math.max(0, Math.min(Number(w) || 0, Number(h) || 0));
+  return Math.min(base, Math.max(1.8, minSide * 0.14));
+}
+
 function drawSVGEdgeBanding(parentG, r, x, y, w, h, bandW = 6) {
-  
-  let edges = r.edges;
-  if(r.rotated) {
-    edges = {
-      l: r.edges.t,
-      r: r.edges.b,
-      t: r.edges.l,
-      b: r.edges.r
-    };
-  }
+  const edges = getPlacedRectEdges(r);
+  const effBandW = getEffectiveEdgeBandWidth(w, h, bandW);
+  if (effBandW <= 0) return;
   
   if(edges.l) {
     const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
     rect.setAttribute("x", x);
     rect.setAttribute("y", y);
-    rect.setAttribute("width", bandW);
+    rect.setAttribute("width", effBandW);
     rect.setAttribute("height", h);
     rect.setAttribute("fill", "url(#hatchPattern)");
     parentG.appendChild(rect);
@@ -21549,9 +21571,9 @@ function drawSVGEdgeBanding(parentG, r, x, y, w, h, bandW = 6) {
   
   if(edges.r) {
     const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
-    rect.setAttribute("x", x + w - bandW);
+    rect.setAttribute("x", x + w - effBandW);
     rect.setAttribute("y", y);
-    rect.setAttribute("width", bandW);
+    rect.setAttribute("width", effBandW);
     rect.setAttribute("height", h);
     rect.setAttribute("fill", "url(#hatchPattern)");
     parentG.appendChild(rect);
@@ -21562,7 +21584,7 @@ function drawSVGEdgeBanding(parentG, r, x, y, w, h, bandW = 6) {
     rect.setAttribute("x", x);
     rect.setAttribute("y", y);
     rect.setAttribute("width", w);
-    rect.setAttribute("height", bandW);
+    rect.setAttribute("height", effBandW);
     rect.setAttribute("fill", "url(#hatchPattern)");
     parentG.appendChild(rect);
   }
@@ -21570,9 +21592,9 @@ function drawSVGEdgeBanding(parentG, r, x, y, w, h, bandW = 6) {
   if(edges.b) {
     const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
     rect.setAttribute("x", x);
-    rect.setAttribute("y", y + h - bandW);
+    rect.setAttribute("y", y + h - effBandW);
     rect.setAttribute("width", w);
-    rect.setAttribute("height", bandW);
+    rect.setAttribute("height", effBandW);
     rect.setAttribute("fill", "url(#hatchPattern)");
     parentG.appendChild(rect);
   }
@@ -21603,41 +21625,163 @@ function getPlacedRectEdges(r) {
   return { l: !!e.l, r: !!e.r, t: !!e.t, b: !!e.b };
 }
 
+function resolvePartLabelLayout(w, h, displayW, displayH, options = {}) {
+  const baseBandW = (options && options.bandW !== undefined && options.bandW !== null)
+    ? Math.max(0, Number(options.bandW) || 0)
+    : 6;
+  const effBandW = getEffectiveEdgeBandWidth(w, h, baseBandW);
+  const edges = (options && options.edges) ? options.edges : { l: false, r: false, t: false, b: false };
+  const bL = edges.l ? effBandW : 0;
+  const bR = edges.r ? effBandW : 0;
+  const bT = edges.t ? effBandW : 0;
+  const bB = edges.b ? effBandW : 0;
+
+  const wStr = String(Math.round(Number(displayW) || 0));
+  const hStr = String(Math.round(Number(displayH) || 0));
+  const charFactor = 0.60;
+  const maxEdgeFS = Math.max(6, Number(options && options.maxEdgeFS) || 18);
+  const minDoubleFS = Math.max(5.5, Number(options && options.minDoubleFS) || 9.0);
+  const minSingleFS = Math.max(5.0, Number(options && options.minSingleFS) || 6.5);
+  const preferSinglePerAxis = !!(options && options.preferSinglePerAxis);
+  const thicknessCap = Math.min(w, h) * 0.22;
+  const fsCap = Math.min(maxEdgeFS, thicknessCap);
+
+  const buildCandidate = (nW, nH, fs) => {
+    const gap = Math.max(1.2, fs * 0.18);
+    const midGap = Math.max(2.5, fs * 0.35);
+    const hasT = nW >= 1;
+    const hasB = nW >= 2;
+    const hasL = nH >= 1;
+    const hasR = nH >= 2;
+    const endL = hasL ? (bL + fs + gap) : bL;
+    const endR = hasR ? (bR + fs + gap) : bR;
+    const endT = hasT ? (bT + fs + gap) : bT;
+    const endB = hasB ? (bB + fs + gap) : bB;
+    const needW = wStr.length * fs * charFactor;
+    const needH = hStr.length * fs * charFactor;
+    if (needW > w - endL - endR - gap * 2) return null;
+    if (needH > h - endT - endB - gap * 2) return null;
+    if (nW === 2 && h < endT + endB + midGap) return null;
+    if (nH === 2 && w < endL + endR + midGap) return null;
+    const offL = hasL ? (bL + fs * 0.5 + gap) : bL;
+    const offR = hasR ? (bR + fs * 0.5 + gap) : bR;
+    const offT = hasT ? (bT + fs * 0.5 + gap) : bT;
+    const offB = hasB ? (bB + fs * 0.5 + gap) : bB;
+    return {
+      mode: 'edges',
+      fontSize: Math.round(fs * 10) / 10,
+      nW,
+      nH,
+      hasT,
+      hasB,
+      hasL,
+      hasR,
+      effBandW,
+      bL,
+      bR,
+      bT,
+      bB,
+      gap,
+      endL,
+      endR,
+      endT,
+      endB,
+      offL,
+      offR,
+      offT,
+      offB
+    };
+  };
+
+  const tiers = preferSinglePerAxis
+    ? [[1, 1, minSingleFS]]
+    : [
+        [2, 2, minDoubleFS],
+        [2, 1, minDoubleFS],
+        [1, 2, minDoubleFS],
+        [1, 1, minSingleFS]
+      ];
+
+  const startFS = Math.floor(fsCap * 2) / 2;
+  for (const [nW, nH, minFS] of tiers) {
+    if (startFS < minFS) continue;
+    for (let fs = startFS; fs >= minFS - 0.001; fs -= 0.5) {
+      const cand = buildCandidate(nW, nH, fs);
+      if (cand) return cand;
+    }
+  }
+
+  return {
+    mode: 'center',
+    fontSize: 0,
+    nW: 0,
+    nH: 0,
+    hasT: false,
+    hasB: false,
+    hasL: false,
+    hasR: false,
+    effBandW,
+    bL,
+    bR,
+    bT,
+    bB
+  };
+}
+
 function drawCompactPartLabel(parentG, r, x, y, w, h, options = {}) {
   const placedDims = getPlacedRectDisplayDims(r);
-  const dimStr = `${Math.round(placedDims.w)}×${Math.round(placedDims.h)}`;
+  const wStr = String(Math.round(placedDims.w));
+  const hStr = String(Math.round(placedDims.h));
+  const dimStr = `${wStr}×${hStr}`;
   const name = (options.showName !== false && r && r.name && r.name.trim()) ? r.name.trim() : '';
-  const bandW = Math.max(0, Number(options.bandW) || 0);
+  const baseBandW = (options && options.bandW !== undefined && options.bandW !== null)
+    ? Math.max(0, Number(options.bandW) || 0)
+    : 6;
+  const effBandW = getEffectiveEdgeBandWidth(w, h, baseBandW);
   const edges = getPlacedRectEdges(r);
   const isExport = !!options.isExport;
   const isPrint = !!options.isPrint;
   const preferredFS = Number(options.preferredFontSize) || (isExport ? 16 : (isPrint ? 12 : 11));
   const minFS = Number(options.minFontSize) || (isExport || isPrint ? 5.2 : 5.5);
+  const allowMicro = !!options.allowMicro;
+  const minMicroFS = Number(options.minMicroFontSize) || 3.0;
+  const effectiveMinFS = allowMicro ? Math.min(minFS, minMicroFS) : minFS;
   const charFactor = 0.58;
 
-  const padL = Math.min(w * 0.18, 2 + (edges.l ? bandW * 0.7 : 0));
-  const padR = Math.min(w * 0.18, 2 + (edges.r ? bandW * 0.7 : 0));
-  const padT = Math.min(h * 0.18, 2 + (edges.t ? bandW * 0.7 : 0));
-  const padB = Math.min(h * 0.18, 2 + (edges.b ? bandW * 0.7 : 0));
+  const basePad = Math.min(1.8, Math.min(w, h) * 0.08);
+  const padL = edges.l ? Math.min(w * 0.22, effBandW * 0.85 + 0.6) : basePad;
+  const padR = edges.r ? Math.min(w * 0.22, effBandW * 0.85 + 0.6) : basePad;
+  const padT = edges.t ? Math.min(h * 0.22, effBandW * 0.85 + 0.6) : basePad;
+  const padB = edges.b ? Math.min(h * 0.22, effBandW * 0.85 + 0.6) : basePad;
   const availW = w - padL - padR;
   const availH = h - padT - padB;
-  if (availW <= 4 || availH <= 4) return false;
+  if (availW < 6 || availH < 6) return false;
 
-  const horizFS = Math.min(preferredFS, availW / (dimStr.length * charFactor), availH * 0.76);
-  const vertFS = Math.min(preferredFS, availH / (dimStr.length * charFactor), availW * 0.76);
-  const rotate = vertFS > horizFS * 1.15;
-  const dimFS = Math.round((rotate ? vertFS : horizFS) * 10) / 10;
-  if (dimFS < minFS) return false;
+  const horizFS = Math.min(preferredFS, availW / (dimStr.length * charFactor), availH * 0.78);
+  const vertFS = Math.min(preferredFS, availH / (dimStr.length * charFactor), availW * 0.78);
+  const singleRotate = vertFS > horizFS * 1.15;
+  const singleFS = singleRotate ? vertFS : horizFS;
+  const twoLineFS = Math.min(
+    preferredFS,
+    availW / (Math.max(wStr.length, hStr.length) * charFactor),
+    (availH - Math.max(0.6, availH * 0.06)) / 2.15
+  );
+
+  // Dwie linie (W nad H) wybieramy, gdy dają wyraźnie większą i czytelniejszą czcionkę (np. małe 100×80 / 80×100)
+  const useTwoLine = twoLineFS > singleFS * 1.08;
+  const rotate = useTwoLine ? false : singleRotate;
+  const dimFS = Math.round((useTwoLine ? twoLineFS : singleFS) * 10) / 10;
+  if (dimFS < effectiveMinFS) return false;
 
   const cx = x + padL + availW / 2;
   const cy = y + padT + availH / 2;
-  const strokeW = Math.max(1.0, Math.min(isPrint ? 3 : (isExport ? 3.5 : 2.2), dimFS * 0.24));
+  const strokeW = Math.max(0.7, Math.min(isPrint ? 3 : (isExport ? 3.5 : 2.2), dimFS * 0.24));
 
   const spanAlong = rotate ? availH : availW;
   const spanAcross = rotate ? availW : availH;
   const nameMinFS = Math.max(4.8, minFS);
   let nameFit = null;
-  if (name && spanAcross >= dimFS * 1.25 + nameMinFS * 1.25 + 2) {
+  if (!useTwoLine && dimFS >= minFS && name && spanAcross >= dimFS * 1.25 + nameMinFS * 1.25 + 2) {
     const maxNameFS = Math.min(dimFS * 0.78, (spanAcross - dimFS * 1.25 - 2) / 1.15);
     if (maxNameFS >= nameMinFS) {
       const fullW = name.length * maxNameFS * charFactor;
@@ -21676,14 +21820,19 @@ function drawCompactPartLabel(parentG, r, x, y, w, h, options = {}) {
     t.setAttribute('font-weight', bold ? '700' : '500');
     t.setAttribute('fill', '#111827');
     t.setAttribute('stroke', 'rgba(255,255,255,0.95)');
-    t.setAttribute('stroke-width', bold ? strokeW : Math.max(0.9, strokeW * 0.8));
+    t.setAttribute('stroke-width', bold ? strokeW : Math.max(0.7, strokeW * 0.8));
     t.setAttribute('paint-order', 'stroke');
     t.setAttribute('pointer-events', 'none');
     t.textContent = txt;
     labelG.appendChild(t);
   };
 
-  if (nameFit) {
+  if (useTwoLine) {
+    const gap = Math.max(0.5, dimFS * 0.14);
+    const step = (dimFS + gap) / 2;
+    appendCenteredText(wStr, baseY - step, dimFS, true);
+    appendCenteredText(hStr, baseY + step, dimFS, true);
+  } else if (nameFit) {
     const gap = Math.max(1.5, (dimFS + nameFit.fontSize) * 0.12);
     const totalH = dimFS + nameFit.fontSize + gap;
     appendCenteredText(dimStr, baseY - totalH / 2 + dimFS / 2, dimFS, true);
@@ -21707,19 +21856,49 @@ function drawSVGDimensionsOnEdges(parentG, r, x, y, w, h, isExport, options = {}
     ? Math.max(0, Number(options.bandW) || 0)
     : 6;
   const edges = (options && options.edges) ? options.edges : getPlacedRectEdges(r);
+  const providedLayout = (options && options.layout && options.layout.mode === 'edges') ? options.layout : null;
 
-  const requestedFontSize = Number(options && options.fontSize);
-  let fontSize = Number.isFinite(requestedFontSize) && requestedFontSize > 0
-    ? requestedFontSize
-    : (isExport ? baseFontSize : calculateFontSize(svgScale || 1, isExport));
-
-  // Dopasuj czcionkę do realnego wolnego miejsca między krawędziami z uwzględnieniem okleiny
-  const safeAvailW = Math.max(8, w - (edges.l ? bandW : 2) - (edges.r ? bandW : 2) - 8);
-  const safeAvailH = Math.max(8, h - (edges.t ? bandW : 2) - (edges.b ? bandW : 2) - 8);
-  const maxWidthFont = safeAvailW / Math.max(1, displayWText.length * 0.62);
-  const maxHeightFont = safeAvailH / Math.max(1, displayHText.length * 0.62);
-  const maxThicknessFont = Math.min(w, h) * 0.24;
-  fontSize = Math.max(5.5, Math.min(fontSize, maxWidthFont, maxHeightFont, maxThicknessFont));
+  let fontSize;
+  let metrics;
+  if (providedLayout) {
+    fontSize = providedLayout.fontSize;
+    metrics = {
+      canDraw: true,
+      offL: providedLayout.offL,
+      offR: providedLayout.offR,
+      offT: providedLayout.offT,
+      offB: providedLayout.offB,
+      hasT: providedLayout.hasT,
+      hasB: providedLayout.hasB,
+      hasL: providedLayout.hasL,
+      hasR: providedLayout.hasR
+    };
+  } else {
+    const requestedFontSize = Number(options && options.fontSize);
+    fontSize = Number.isFinite(requestedFontSize) && requestedFontSize > 0
+      ? requestedFontSize
+      : (isExport ? baseFontSize : calculateFontSize(svgScale || 1, isExport));
+    const effBandW = getEffectiveEdgeBandWidth(w, h, bandW);
+    const safeAvailW = Math.max(8, w - (edges.l ? effBandW : 2) - (edges.r ? effBandW : 2) - 8);
+    const safeAvailH = Math.max(8, h - (edges.t ? effBandW : 2) - (edges.b ? effBandW : 2) - 8);
+    const maxWidthFont = safeAvailW / Math.max(1, displayWText.length * 0.62);
+    const maxHeightFont = safeAvailH / Math.max(1, displayHText.length * 0.62);
+    const maxThicknessFont = Math.min(w, h) * 0.24;
+    fontSize = Math.max(5.5, Math.min(fontSize, maxWidthFont, maxHeightFont, maxThicknessFont));
+    const rawMetrics = getEdgeLabelLayoutMetrics(w, h, fontSize, { ...options, bandW: effBandW, edges });
+    if (!rawMetrics.canDraw) return;
+    metrics = {
+      canDraw: true,
+      offL: rawMetrics.offL,
+      offR: rawMetrics.offR,
+      offT: rawMetrics.offT,
+      offB: rawMetrics.offB,
+      hasT: true,
+      hasB: rawMetrics.canFitTwoHorizontal,
+      hasL: true,
+      hasR: rawMetrics.canFitTwoVertical
+    };
+  }
 
   function addLabelWithBg(text, tx, ty, rotation = 0) {
     const labelG = document.createElementNS("http://www.w3.org/2000/svg", "g");
@@ -21732,7 +21911,7 @@ function drawSVGDimensionsOnEdges(parentG, r, x, y, w, h, isExport, options = {}
     }
     
     const textWidth = text.length * fontSize * 0.56;
-    const padding = Math.max(2, fontSize * 0.2);
+    const padding = Math.max(1.5, fontSize * 0.18);
     
     if(!isExport) {
       const bgRect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
@@ -21768,19 +21947,17 @@ function drawSVGDimensionsOnEdges(parentG, r, x, y, w, h, isExport, options = {}
     
     parentG.appendChild(labelG);
   }
-  
-  const metrics = getEdgeLabelLayoutMetrics(w, h, fontSize, { ...options, bandW, edges });
-  if (!metrics.canDraw) return;
 
-  // Górna szerokość (duplikat na dole tylko gdy jest wygodny zapas)
-  addLabelWithBg(displayWText, x + w / 2, y + metrics.offT);
-  if (metrics.canFitTwoHorizontal) {
+  if (metrics.hasT) {
+    addLabelWithBg(displayWText, x + w / 2, y + metrics.offT);
+  }
+  if (metrics.hasB) {
     addLabelWithBg(displayWText, x + w / 2, y + h - metrics.offB);
   }
-
-  // Lewa wysokość (duplikat po prawej tylko gdy jest wygodny zapas)
-  addLabelWithBg(displayHText, x + metrics.offL, y + h / 2, -Math.PI / 2);
-  if (metrics.canFitTwoVertical) {
+  if (metrics.hasL) {
+    addLabelWithBg(displayHText, x + metrics.offL, y + h / 2, -Math.PI / 2);
+  }
+  if (metrics.hasR) {
     addLabelWithBg(displayHText, x + w - metrics.offR, y + h / 2, Math.PI / 2);
   }
 }
@@ -21794,8 +21971,8 @@ function drawRectLabels(rectG, r, x, y, w, h, isExport, isPrint, scale, sheet) {
   const bandW = isPrint ? 10 : 6;
   const placedEdges = getPlacedRectEdges(r);
 
-  // Font sizes scaled for context
-  const dimFS  = isPrint ? 12 : (isExport ? 18 : 11);
+  // Docelowe rozmiary czcionek dla PDF/druku/eksportu
+  const maxEdgeFS = isPrint ? 18 : (isExport ? 18 : 12);
   const nameFS = isPrint ? 10 : (isExport ? 14 : 10);
   const sw = isPrint ? 3.5 : (isExport ? 4 : 2.5);
 
@@ -21810,7 +21987,7 @@ function drawRectLabels(rectG, r, x, y, w, h, isExport, isPrint, scale, sheet) {
     t.setAttribute('font-weight', bold ? '700' : '500');
     t.setAttribute('fill', '#111827');
     t.setAttribute('stroke', 'rgba(255,255,255,0.97)');
-    t.setAttribute('stroke-width', Math.max(1.1, Math.min(sw, fs * 0.28)));
+    t.setAttribute('stroke-width', Math.max(1.0, Math.min(sw, fs * 0.28)));
     t.setAttribute('paint-order', 'stroke');
     t.setAttribute('pointer-events', 'none');
     t.textContent = text;
@@ -21818,18 +21995,34 @@ function drawRectLabels(rectG, r, x, y, w, h, isExport, isPrint, scale, sheet) {
     return t;
   }
 
-  // Duże formatki: czytelne wymiary przy krawędziach (odsunięte od okleiny!) + nazwa w środku.
-  // Małe i wąskie (np. 160×80, 310×90): czysty wyśrodkowany podpis W×H bez najeżdżania na ramkę.
-  const isLarge = (w >= Math.max(105, dimFS * 5.8) && h >= Math.max(76, dimFS * 4.2));
+  // 4-poziomowa logika:
+  // 1) 2 wymiary na obu przeciwległych bokach (2+2)
+  // 2) 2 na szerszym i 1 na węższym boku (2+1 / 1+2) lub po 1 na każdym boku (1+1)
+  // 3) Wyśrodkowany podpis kompaktowy W×H lub 2 linie W / H
+  // 4) Ostateczność dla mikro-pasków: wymiar tuż pod lub nad formatką
+  const layout = resolvePartLabelLayout(w, h, displayW, displayH, {
+    bandW,
+    edges: placedEdges,
+    maxEdgeFS,
+    minDoubleFS: isPrint ? 10.0 : (isExport ? 9.5 : 8.0),
+    minSingleFS: isPrint ? 8.0 : (isExport ? 7.5 : 6.2)
+  });
 
-  if (isLarge) {
-    const edgeOpts = { bandW, edges: placedEdges };
-    drawSVGDimensionsOnEdges(rectG, r, x, y, w, h, isExport, edgeOpts);
+  if (layout.mode === 'edges') {
+    drawSVGDimensionsOnEdges(rectG, r, x, y, w, h, isExport, {
+      bandW,
+      edges: placedEdges,
+      layout
+    });
     if (name) {
-      const edgeLabelFS = isExport ? 22 : calculateFontSize(scale || svgScale || 1, isExport);
-      const edgeMetrics = getEdgeLabelLayoutMetrics(w, h, Math.min(edgeLabelFS, Math.min(w, h) * 0.24), edgeOpts);
-      const innerBox = getEdgeLabelInnerBox(x, y, w, h, Math.min(edgeLabelFS, Math.min(w, h) * 0.24), edgeMetrics);
-      const longSideBox = getLongSideNameBox(x, y, w, h, Math.min(edgeLabelFS, Math.min(w, h) * 0.24), edgeMetrics);
+      const namePad = Math.max(1.8, layout.fontSize * 0.16);
+      const innerBox = {
+        x: x + layout.endL + namePad,
+        y: y + layout.endT + namePad,
+        w: w - layout.endL - layout.endR - namePad * 2,
+        h: h - layout.endT - layout.endB - namePad * 2
+      };
+      const longSideBox = (h > w && innerBox.h > innerBox.w * 1.15) ? innerBox : null;
       const nameFit = fitNameLabelInBox(name, innerBox, nameFS, isPrint ? 5.5 : 6, longSideBox);
       if (nameFit) {
         const nameBox = nameFit.box || innerBox;
@@ -21844,13 +22037,14 @@ function drawRectLabels(rectG, r, x, y, w, h, isExport, isPrint, scale, sheet) {
     return;
   }
 
-  // Małe / wąskie formatki: wyśrodkowany podpis kompaktowy W×H (+ nazwa jeśli wygodnie się mieści)
   const drewCompact = drawCompactPartLabel(rectG, r, x, y, w, h, {
     isExport,
     isPrint,
     bandW,
-    preferredFontSize: dimFS,
-    minFontSize: isPrint ? 5.2 : (isExport ? 5.5 : 5.5),
+    preferredFontSize: isPrint ? 12 : (isExport ? 16 : 11),
+    minFontSize: 5.2,
+    minMicroFontSize: 3.0,
+    allowMicro: true,
     showName: true
   });
   if (drewCompact) return;

@@ -24,6 +24,7 @@ export function attachSvgTouchBridge(svgEl: SVGSVGElement | null): () => void {
 
   const handleTouchStart = (e: TouchEvent) => {
     if (e.touches.length !== 1) return;
+    if (svgEl.dataset.zoomed === '1') return;
     const touch = e.touches[0];
     const target = touch.target as Element | null;
     const rectGroup = target?.closest?.('[data-rect-id]') ?? null;

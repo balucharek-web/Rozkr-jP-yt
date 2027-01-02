@@ -2163,7 +2163,7 @@ test('getPlacedRectEdges i getEdgeLabelLayoutMetrics uwzględniają obrót i sze
   assert.equal(singleAxis.canFitTwoVertical, false);
 });
 
-test('drawCompactPartLabel i drawRectLabels poprawnie obsługują małe (160×80, 310×90) i duże (460×590) formatki', () => {
+test('resolvePartLabelLayout, drawCompactPartLabel i drawRectLabels realizują hierarchię 2+2 -> 2+1/1+2 -> 1+1 -> środek (1L / 2L)', () => {
   const dom = createMockSvgDom();
   const ctx = loadEngineSandbox({
     document: dom.document,
@@ -2177,6 +2177,8 @@ test('drawCompactPartLabel i drawRectLabels poprawnie obsługują małe (160×80
   });
   for (const fn of [
     'getPlacedRectEdges',
+    'getEffectiveEdgeBandWidth',
+    'resolvePartLabelLayout',
     'getEdgeLabelLayoutMetrics',
     'getEdgeLabelInnerBox',
     'getLongSideNameBox',
@@ -2189,53 +2191,93 @@ test('drawCompactPartLabel i drawRectLabels poprawnie obsługują małe (160×80
     vm.runInContext(extractFunction(ENGINE_SOURCE, fn), ctx);
   }
 
-  // Skrajnie mała formatka -> false (brak nakładania)
+  // Proporcjonalna szerokość okleiny na małych formatkach
+  assert.equal(ctx.getEffectiveEdgeBandWidth(200, 160, 6), 6);
+  assert.ok(ctx.getEffectiveEdgeBandWidth(18, 14, 6) < 2.2);
+
+  // Skrajnie mała formatka bez allowMicro -> false (brak nakładania)
   const microG = dom.document.createElementNS('http://www.w3.org/2000/svg', 'g');
   const drewMicro = ctx.drawCompactPartLabel(microG, { w: 40, h: 20, origW: 40, origH: 20 }, 0, 0, 8, 5, {});
   assert.equal(drewMicro, false);
   assert.equal(dom.texts(microG).length, 0);
 
-  // Wąska i wysoka formatka -> etykieta obrócona -90°
+  // Wąska i wysoka formatka -> etykieta jednowierszowa obrócona -90°
   const tallG = dom.document.createElementNS('http://www.w3.org/2000/svg', 'g');
   const drewTall = ctx.drawCompactPartLabel(tallG, { w: 80, h: 310, origW: 80, origH: 310 }, 0, 0, 32, 140, {});
   assert.equal(drewTall, true);
   assert.ok(tallG.children[0].attrs.transform?.includes('rotate(-90)'));
 
-  // PDF scale (~0.62) dla 160×80 (99×50 px) -> pojedynczy wyśrodkowany podpis 160×80 (nie 4 etykiety krawędzi)
-  const small160G = dom.document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  // Formatka 100×80 na telefonie (scale ~0.145 -> 14.5×11.6 px) -> NIE może być pusta; rysuje 2 linie: 100 / 80
+  const tiny100G = dom.document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  const drew100 = ctx.drawCompactPartLabel(
+    tiny100G,
+    { w: 100, h: 80, origW: 100, origH: 80, name: 'Mała', edges: {} },
+    0, 0, 14.5, 11.6,
+    { isExport: false, bandW: 6, preferredFontSize: 11, minFontSize: 5.5, minMicroFontSize: 3.0, allowMicro: true },
+  );
+  assert.equal(drew100, true);
+  assert.deepEqual(dom.texts(tiny100G).map((t) => t.textContent), ['100', '80']);
+
+  // Pionowa 80×100 na telefonie -> również 2 linie w pionie bez obrotu (80 / 100)
+  const tiny80G = dom.document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  const drew80 = ctx.drawCompactPartLabel(
+    tiny80G,
+    { w: 80, h: 100, origW: 80, origH: 100, name: 'Mała', edges: {} },
+    0, 0, 11.6, 14.5,
+    { isExport: false, bandW: 6, preferredFontSize: 11, minFontSize: 5.5, minMicroFontSize: 3.0, allowMicro: true },
+  );
+  assert.equal(drew80, true);
+  assert.deepEqual(dom.texts(tiny80G).map((t) => t.textContent), ['80', '100']);
+
+  // Hierarchia na telefonie (scale=0.142): 340×260 i 310×300 dostają wymiary na bokach (nie na środku!)
+  const phone340 = ctx.resolvePartLabelLayout(340 * 0.142, 260 * 0.142, 340, 260, {
+    bandW: 6, edges: { l: true, r: true, t: true, b: true }, maxEdgeFS: 11, minDoubleFS: 8.0, minSingleFS: 6.2,
+  });
+  assert.equal(phone340.mode, 'edges');
+  const phone310 = ctx.resolvePartLabelLayout(310 * 0.142, 300 * 0.142, 310, 300, {
+    bandW: 6, edges: { l: true, r: true, t: true, b: true }, maxEdgeFS: 11, minDoubleFS: 8.0, minSingleFS: 6.2,
+  });
+  assert.equal(phone310.mode, 'edges');
+
+  // PDF scale (~0.618) dla 330×120 (204×74 px) -> spokojnie mieszczą się 2 wymiary na obu bokach (2+2)
+  const pdf330G = dom.document.createElementNS('http://www.w3.org/2000/svg', 'g');
   ctx.drawRectLabels(
-    small160G,
+    pdf330G,
+    { w: 330, h: 120, origW: 330, origH: 120, name: 'Listwa', edges: { l: true, r: true, t: true, b: true } },
+    0, 0, 204, 74,
+    true, false, 0.618, { sheetW: 2440, sheetH: 1220 },
+  );
+  const t330 = dom.texts(pdf330G).map((t) => t.textContent);
+  assert.equal(t330.filter((s) => s === '330').length, 2, '330×120 na PDF powinno mieć wymiar 330 na obu poziomych bokach');
+  assert.equal(t330.filter((s) => s === '120').length, 2, '330×120 na PDF powinno mieć wymiar 120 na obu pionowych bokach');
+
+  // PDF scale (~0.618) dla 160×80 (99×49 px) i 310×90 (192×56 px) -> czyste dopasowane etykiety krawędzi bez kolizji z okleiną
+  const pdf160G = dom.document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  ctx.drawRectLabels(
+    pdf160G,
     { w: 160, h: 80, origW: 160, origH: 80, name: 'Wypełnienie 41', edges: { l: true } },
-    0, 0, 99, 50,
-    true, false, 0.62, { sheetW: 2440, sheetH: 1220 },
+    0, 0, 99, 49,
+    true, false, 0.618, { sheetW: 2440, sheetH: 1220 },
   );
-  const t160 = dom.texts(small160G).map((t) => t.textContent);
-  assert.equal(t160[0], '160×80');
-  assert.ok(!t160.includes('160'), 'mała formatka 160×80 nie powinna mieć osobnych etykiet krawędzi');
+  const t160 = dom.texts(pdf160G);
+  assert.ok(t160.some((t) => t.textContent === '160'));
+  assert.ok(t160.some((t) => t.textContent === '80'));
+  const left80Group = pdf160G.children.find((ch) => String(ch.attrs.transform || '').includes('rotate(-90)'));
+  const left80X = Number(left80Group.attrs.transform.match(/translate\(([^,]+),/)[1]);
+  const left80FS = Number(dom.texts(left80Group)[0].attrs['font-size']);
+  assert.ok(left80X - left80FS * 0.5 > 6, 'lewa etykieta 80 na PDF musi być odsunięta poza okleinę 6px');
 
-  // PDF scale (~0.62) dla 310×90 (192×56 px) -> pojedynczy wyśrodkowany podpis 310×90
-  const small310G = dom.document.createElementNS('http://www.w3.org/2000/svg', 'g');
-  ctx.drawRectLabels(
-    small310G,
-    { w: 310, h: 90, origW: 310, origH: 90, name: 'Pion 27', edges: { l: true, r: true } },
-    0, 0, 192, 56,
-    true, false, 0.62, { sheetW: 2440, sheetH: 1220 },
-  );
-  const t310 = dom.texts(small310G).map((t) => t.textContent);
-  assert.equal(t310[0], '310×90');
-  assert.ok(!t310.includes('310'));
-
-  // Duża formatka 460×590 (285×366 px) z okleiną -> etykiety krawędzi odsunięte poza pasek bandW=6
+  // PDF scale (~0.618) dla 460×590 (285×366 px) z okleiną -> 2+2 i nazwa
   const bigG = dom.document.createElementNS('http://www.w3.org/2000/svg', 'g');
   ctx.drawRectLabels(
     bigG,
     { w: 460, h: 590, origW: 460, origH: 590, name: 'Wypełnienie 49', edges: { l: true, r: true, t: true, b: true } },
     0, 0, 285, 366,
-    true, false, 0.62, { sheetW: 2440, sheetH: 1220 },
+    true, false, 0.618, { sheetW: 2440, sheetH: 1220 },
   );
   const bigTexts = dom.texts(bigG);
-  assert.ok(bigTexts.some((t) => t.textContent === '460'));
-  assert.ok(bigTexts.some((t) => t.textContent === '590'));
+  assert.equal(bigTexts.filter((t) => t.textContent === '460').length, 2);
+  assert.equal(bigTexts.filter((t) => t.textContent === '590').length, 2);
   assert.ok(bigTexts.some((t) => t.textContent === 'Wypełnienie 49'));
 
   // Explicit bandW: 0 jest respektowane w drawSVGDimensionsOnEdges
@@ -2263,7 +2305,7 @@ test('drawCompactPartLabel i drawRectLabels poprawnie obsługują małe (160×80
   assert.equal(getTopY(withBandG), getTopY(noBandG));
 });
 
-test('drawSheetSVG w trybie PDF/druku zapewnia margines dla wymiarów zewnętrznych płyty 2440×1220', () => {
+test('drawSheetSVG w trybie PDF/druku zapewnia margines dla wymiarów zewnętrznych płyty 2440×1220 i rysuje 330×120 na bokach', () => {
   const dom = createMockSvgDom();
   const ctx = loadEngineSandbox({
     document: dom.document,
@@ -2280,6 +2322,8 @@ test('drawSheetSVG w trybie PDF/druku zapewnia margines dla wymiarów zewnętrzn
   });
   for (const fn of [
     'getPlacedRectEdges',
+    'getEffectiveEdgeBandWidth',
+    'resolvePartLabelLayout',
     'getEdgeLabelLayoutMetrics',
     'getEdgeLabelInnerBox',
     'getLongSideNameBox',
@@ -2299,11 +2343,11 @@ test('drawSheetSVG w trybie PDF/druku zapewnia margines dla wymiarów zewnętrzn
     sheetW: 2440,
     sheetH: 1220,
     rects: [
-      { id: 'r1', x: 0, y: 0, w: 160, h: 80, origW: 160, origH: 80, name: 'Wypełnienie 41', edges: { l: true }, colorIndex: 0 },
-      { id: 'r2', x: 163, y: 0, w: 310, h: 90, origW: 310, origH: 90, name: 'Pion 27', edges: { l: true, r: true }, colorIndex: 1 },
-      { id: 'r3', x: 0, y: 120, w: 460, h: 590, origW: 460, origH: 590, name: 'Wypełnienie 49', edges: { l: true, r: true, t: true, b: true }, colorIndex: 2 },
+      { id: 'r0', x: 0, y: 0, w: 330, h: 120, origW: 330, origH: 120, name: 'Listwa 1', edges: { l: true, r: true, t: true, b: true }, colorIndex: 0 },
+      { id: 'r1', x: 340, y: 0, w: 100, h: 80, origW: 100, origH: 80, name: 'Mala', edges: {}, colorIndex: 1 },
+      { id: 'r2', x: 0, y: 140, w: 460, h: 590, origW: 460, origH: 590, name: 'Wypełnienie 49', edges: { l: true, r: true, t: true, b: true }, colorIndex: 2 },
     ],
-    wastes: [{ x: 470, y: 120, w: 600, h: 500 }],
+    wastes: [{ x: 470, y: 140, w: 600, h: 500 }],
   };
 
   for (const isPrint of [false, true]) {
@@ -2324,9 +2368,10 @@ test('drawSheetSVG w trybie PDF/druku zapewnia margines dla wymiarów zewnętrzn
     assert.ok(wy + wfs * 0.5 <= 900 - 8, `isPrint=${isPrint}: etykieta 2440 mm za blisko dolnej krawędzi (y=${wy}, fs=${wfs})`);
 
     const all = texts.map((t) => t.textContent);
-    assert.ok(all.includes('160×80'), `isPrint=${isPrint}: mała formatka 160×80 powinna mieć podpis kompaktowy`);
-    assert.ok(all.includes('310×90'), `isPrint=${isPrint}: wąska formatka 310×90 powinna mieć podpis kompaktowy`);
+    assert.ok(all.includes('330') && all.includes('120'), `isPrint=${isPrint}: formatka 330×120 powinna mieć wymiary na bokach`);
+    assert.ok(all.includes('100') && all.includes('80'), `isPrint=${isPrint}: formatka 100×80 powinna mieć widoczne wymiary`);
     assert.ok(all.includes('460') && all.includes('590'), `isPrint=${isPrint}: duża formatka 460×590 powinna mieć wymiary na krawędziach`);
   }
 });
+
 

@@ -82,8 +82,10 @@ export function AppHeader({
                 className="quota-panel-btn quota-panel-btn-primary"
                 id="quotaPanelLoginBtn"
                 onClick={onOpenAccount}
+                aria-label="Zaloguj się"
               >
-                Zaloguj się
+                <span className="header-label-desktop">Zaloguj się</span>
+                <span className="header-label-mobile">Zaloguj</span>
               </button>
             </div>
           ) : (
@@ -94,20 +96,52 @@ export function AppHeader({
               <div className="quota-panel-actions">
                 <button
                   type="button"
-                  className="quota-panel-btn"
+                  className="quota-panel-btn header-account-btn"
                   id="quotaPanelBtn"
                   onClick={onOpenAccount}
+                  aria-label={`Konto: ${accountLabel}`}
+                  title={accountLabel}
                 >
-                  Konto
+                  <svg
+                    viewBox="0 0 24 24"
+                    width="15"
+                    height="15"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <circle cx="12" cy="8" r="4" />
+                    <path d="M4 20c1.5-4 14.5-4 16 0" />
+                  </svg>
+                  <span className="header-label-desktop">Konto</span>
                 </button>
                 {user.isAdmin && (
                   <button
                     type="button"
-                    className="quota-panel-btn quota-panel-btn-primary"
+                    className="quota-panel-btn quota-panel-btn-primary header-admin-btn"
                     id="quotaPanelAdminBtn"
                     onClick={onOpenAdmin}
+                    aria-label="Konfiguracja administratora"
+                    title="Konfiguracja"
                   >
-                    ⚙ Konfiguracja
+                    <svg
+                      viewBox="0 0 24 24"
+                      width="15"
+                      height="15"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <circle cx="12" cy="12" r="3" />
+                      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                    </svg>
+                    <span className="header-label-desktop">Konfiguracja</span>
                   </button>
                 )}
               </div>
@@ -138,7 +172,7 @@ export function AppHeader({
                 <path d="m7 10 5 5 5-5" />
                 <path d="M4 19h16" />
               </svg>
-              <span>Zainstaluj</span>
+              <span className="header-label-desktop">Zainstaluj</span>
             </button>
           )}
         </div>
