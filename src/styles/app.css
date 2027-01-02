@@ -1319,7 +1319,7 @@ body.printing #printArea { display: block; }
     position:sticky;
     bottom:calc(8px + env(safe-area-inset-bottom, 0px));
     z-index:80;
-    margin-top:2px;
+    margin-top:0;
     padding:8px;
     border-radius:14px;
     background:#fff;
@@ -1339,6 +1339,8 @@ body.printing #printArea { display: block; }
   .container{
     padding:10px max(10px, env(safe-area-inset-right, 0px)) 14px max(10px, env(safe-area-inset-left, 0px));
     gap:10px;
+    align-content:start;
+    grid-auto-rows:max-content;
     max-width:100%;
     min-width:0;
   }
