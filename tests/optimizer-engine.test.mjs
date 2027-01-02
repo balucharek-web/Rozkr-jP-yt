@@ -1759,6 +1759,206 @@ test('bezpieczeństwo scalania bloków: brak scalania przez pas odpadu i obsług
   assert.equal(reorderRes[0].subStrips[0].rects[1].w, 400);
 });
 
+function loadFullEngineForAlgoTests() {
+  const noop = () => {};
+  const makeStubEl = () => ({
+    value: '',
+    checked: false,
+    textContent: '',
+    innerHTML: '',
+    className: '',
+    style: {},
+    dataset: {},
+    classList: { add: noop, remove: noop, toggle: noop, contains: () => false },
+    addEventListener: noop,
+    removeEventListener: noop,
+    appendChild: noop,
+    removeChild: noop,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    closest: () => null,
+    setAttribute: noop,
+    getAttribute: () => null,
+    focus: noop,
+    select: noop,
+    setSelectionRange: noop,
+    getBoundingClientRect: () => ({ x: 0, y: 0, width: 1000, height: 600, top: 0, left: 0, right: 1000, bottom: 600 }),
+    clientWidth: 1000,
+    clientHeight: 600,
+  });
+  const doc = {
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: makeStubEl,
+    createElementNS: makeStubEl,
+    addEventListener: noop,
+    removeEventListener: noop,
+    body: makeStubEl(),
+    documentElement: makeStubEl(),
+    activeElement: null,
+  };
+  const sandbox = {
+    console: { log: noop, warn: noop, error: noop, info: noop },
+    Math, Number, String, Boolean, Array, Object, Set, Map, WeakMap, WeakSet,
+    JSON, Date, RegExp, Error, TypeError, RangeError, Float64Array, Int32Array, Uint8Array,
+    Promise, parseInt, parseFloat, isNaN, isFinite,
+    performance: { now: () => Date.now() },
+    setTimeout: () => 0,
+    clearTimeout: noop,
+    setInterval: () => 0,
+    clearInterval: noop,
+    requestAnimationFrame: noop,
+    cancelAnimationFrame: noop,
+    structuredClone,
+    localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+    navigator: { userAgent: 'node-test' },
+    location: { href: 'http://localhost/', protocol: 'http:', origin: 'http://localhost' },
+    CustomEvent: class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+    Event: class Event { constructor(type) { this.type = type; } },
+    Blob: class Blob {},
+    URL: { createObjectURL: () => '', revokeObjectURL: noop },
+    document: doc,
+    window: null,
+    globalThis: null,
+    self: null,
+    fetch: () => Promise.resolve({ ok: false, text: () => Promise.resolve('') }),
+    addEventListener: noop,
+    removeEventListener: noop,
+    dispatchEvent: noop,
+    devicePixelRatio: 1,
+    innerWidth: 1280,
+    innerHeight: 800,
+    matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(ENGINE_SOURCE, ctx, { filename: 'optimizer-engine.js' });
+  return ctx;
+}
+
+test('dokładne skalowanie GCD w solveExact1DStripKnapsack zachowuje precyzję 1 mm na płycie 2800×2070', () => {
+  const ctx = loadEngineSandbox({ DIM_ROUND_FACTOR: 10 });
+  vm.runInContext(extractFunction(ENGINE_SOURCE, 'solveExact1DStripKnapsack'), ctx);
+
+  // Płyta 2800 z obrzynem 10 -> użyteczne 2780 mm; rzaz 4 mm -> capPadded = 2784 mm
+  // 4 × 692 + 3 × 4 = 2780 mm (padded: 4 × 696 = 2784 mm). Przy maxCells=1800 dawniej krok skakał na 2 mm i gubił wynik!
+  const res = ctx.solveExact1DStripKnapsack(
+    [
+      { id: 'tight', sizeMm: 692, count: 4, value: 100 },
+      { id: 'small', sizeMm: 500, count: 4, value: 60 },
+    ],
+    2780,
+    4,
+    { maxCells: 1800 },
+  );
+  assert.equal(res.exact, true);
+  assert.equal(res.usedMm, 2780);
+  assert.equal(res.leftoverMm, 0);
+  assert.equal(res.selected.reduce((s, x) => s + x.count, 0), 4);
+  assert.equal(res.selected[0].ref.id, 'tight');
+  assert.ok(res.stepMm >= 1);
+});
+
+test('LP Column Generation: uczciwe metadane optymalności, dwustrategiowy pricing i Residual Fractional Diving', () => {
+  const ctx = loadFullEngineForAlgoTests();
+  const items = [];
+  const specs = [
+    [600, 400, 3],
+    [450, 350, 3],
+    [800, 300, 2],
+    [350, 280, 4],
+    [520, 420, 2],
+  ];
+  let idx = 0;
+  for (const [w, h, qty] of specs) {
+    for (let c = 0; c < qty; c++) {
+      items.push({ id: `lp_${idx++}`, name: `F${idx}`, w, h, origW: w, origH: h, grain: 'any', edges: { l: false, r: false, t: false, b: false } });
+    }
+  }
+  const sheets = Array.from({ length: 6 }, (_, i) => ({ id: `ls_${i}`, name: `P${i + 1}`, w: 2800, h: 2070, type: 'full' }));
+  ctx.__lpData = { items, sheets };
+  const res = vm.runInContext(`(() => {
+    sheetTrimMm = 10; sheetTrimPerEdge = { l: 10, r: 10, t: 10, b: 10 };
+    sheetGrainEnabled = false; panelSawStrict2Stage = false;
+    return runLpColumnGenerationMultiSheetPass(__lpData.items, __lpData.sheets, 3, 10, Date.now() + 8000);
+  })()`, ctx);
+  assert.ok(res && Array.isArray(res.sheets) && res.sheets.length >= 1);
+  assert.equal(res.skipped, 0);
+  assert.equal(res.lpOptimalityProven, false);
+  assert.ok(['no-negative-reduced-cost-heuristic', 'iteration-limit', 'time-budget'].includes(res.lpTerminationReason));
+  assert.equal(typeof res.pricingExact, 'boolean');
+  assert.ok(res.fractionalDiveSheets >= 0);
+});
+
+test('headCutGuillotinePack (Z-cut 3-stage) układa arkusz z poprawną gilotyną i wszystkimi ID', () => {
+  const ctx = loadFullEngineForAlgoTests();
+  const items = [
+    { id: 'h1', name: 'Wysoki', w: 500, h: 900, origW: 500, origH: 900, grain: 'any', edges: { l: false, r: false, t: false, b: false } },
+    { id: 'h2', name: 'Wysoki2', w: 500, h: 900, origW: 500, origH: 900, grain: 'any', edges: { l: false, r: false, t: false, b: false } },
+    { id: 'w1', name: 'Szeroki', w: 1200, h: 400, origW: 1200, origH: 400, grain: 'any', edges: { l: false, r: false, t: false, b: false } },
+    { id: 'w2', name: 'Szeroki2', w: 1200, h: 400, origW: 1200, origH: 400, grain: 'any', edges: { l: false, r: false, t: false, b: false } },
+    { id: 's1', name: 'Mały', w: 400, h: 300, origW: 400, origH: 300, grain: 'any', edges: { l: false, r: false, t: false, b: false } },
+  ];
+  ctx.__hcItems = items;
+  const out = vm.runInContext(`(() => {
+    sheetTrimMm = 10; sheetTrimPerEdge = { l: 10, r: 10, t: 10, b: 10 };
+    sheetGrainEnabled = false;
+    const r = headCutGuillotinePack(__hcItems, 2800, 2070, 3, { target: 'waste' });
+    const errs = r && r.sheets[0] ? validateSheetPhysicalFeasibility(r.sheets[0], 3, { requireGuillotinePlan: true }) : ['brak'];
+    return { r, errs };
+  })()`, ctx);
+  assert.ok(out.r && out.r.sheets.length === 1);
+  assert.equal(out.r.skipped, 0);
+  assert.deepEqual(Array.from(out.errs), []);
+  const ids = new Set(Array.from(out.r.sheets[0].rects).map((r) => r.id));
+  assert.equal(ids.size, items.length);
+});
+
+test('computeSolutionEconomicCost i analyzeStackCuttingPlan poprawnie liczą koszty oraz pakiety płyt', () => {
+  const ctx = loadFullEngineForAlgoTests();
+  const rectA = { id: 'r1', x: 10, y: 10, w: 600, h: 400 };
+  const sheetBase = {
+    sheetW: 2000,
+    sheetH: 1000,
+    rects: [rectA],
+    wastes: [{ x: 613, y: 10, w: 1377, h: 980, type: 'usable' }],
+    cutPlan: { firstStage: 'horizontal', steps: [{ lengthMm: 2000 }, { lengthMm: 1000 }] },
+  };
+  const fakeSheets = [
+    structuredClone(sheetBase),
+    structuredClone(sheetBase),
+    structuredClone(sheetBase),
+    structuredClone(sheetBase),
+    structuredClone(sheetBase),
+  ];
+  ctx.__eco = { sheets: fakeSheets };
+  const eco = vm.runInContext(`computeSolutionEconomicCost({ sheets: __eco.sheets, skipped: 0 }, {
+    sheetPriceMode: 'sheet',
+    sheetPrice: 100,
+    cutPriceMode: 'cut_m',
+    cutPrice: 2,
+    remnantCreditPerM2: 10,
+  })`, ctx);
+  // 5 płyt × 100 = 500; 5 × 3 m cięcia × 2 = 30; resztka ≈ 5 × (1.377×0.98) × 10 ≈ 67.47
+  assert.equal(eco.materialCost, 500);
+  assert.equal(eco.cutCost, 30);
+  assert.ok(eco.remnantCredit > 67 && eco.remnantCredit < 68);
+  assert.equal(eco.totalCost, Math.round((eco.materialCost + eco.cutCost - eco.remnantCredit) * 100) / 100);
+  assert.equal(eco.isConfigured, true);
+
+  const stack = vm.runInContext(`analyzeStackCuttingPlan(__eco.sheets, { maxSheetsPerStack: 4 })`, ctx);
+  assert.equal(stack.totalSheets, 5);
+  assert.equal(stack.uniquePatterns, 1);
+  assert.equal(stack.totalStacks, 2); // ceil(5 / 4) = 2 pakiety
+  assert.equal(stack.rawCutCount, 10);
+  assert.equal(stack.stackedCutCount, 4);
+  assert.equal(stack.estimatedCutSavingsPct, 60);
+});
+
+
 
 
 
