@@ -2081,3 +2081,252 @@ test('addWasteLabel zmniejsza czcionkę lub ukrywa etykietę, aby nigdy nie wych
   assert.equal(bigG.children[0].attrs.transform, undefined);
   assert.equal(bigG.children[0].attrs['font-size'], 11);
 });
+
+function createMockSvgDom() {
+  const makeEl = (tag) => {
+    const attrs = {};
+    const children = [];
+    return {
+      tagName: tag,
+      attrs,
+      children,
+      textContent: '',
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return attrs[k]; },
+      appendChild(child) { children.push(child); return child; },
+    };
+  };
+  const collect = (node, pred, out = []) => {
+    if (!node) return out;
+    if (pred(node)) out.push(node);
+    for (const c of node.children || []) collect(c, pred, out);
+    return out;
+  };
+  return {
+    document: { createElementNS(_ns, tag) { return makeEl(tag); } },
+    collect,
+    texts(node) { return collect(node, (n) => n.tagName === 'text'); },
+  };
+}
+
+test('getPlacedRectEdges i getEdgeLabelLayoutMetrics uwzględniają obrót i szerokość okleiny', () => {
+  const ctx = loadEngineSandbox({
+    clamp: (v, lo, hi) => Math.max(lo, Math.min(hi, v)),
+    getPlacedRectDisplayDims: (r) => ({
+      w: r.rotated ? (r.origH || r.h) : (r.origW || r.w),
+      h: r.rotated ? (r.origW || r.w) : (r.origH || r.h),
+    }),
+  });
+  for (const fn of [
+    'getPlacedRectEdges',
+    'getEdgeLabelLayoutMetrics',
+    'getEdgeLabelInnerBox',
+  ]) {
+    vm.runInContext(extractFunction(ENGINE_SOURCE, fn), ctx);
+  }
+
+  assert.deepEqual(
+    { ...ctx.getPlacedRectEdges({ rotated: false, edges: { l: true, r: false, t: true, b: false } }) },
+    { l: true, r: false, t: true, b: false },
+  );
+  // Obrót 90° mapuje krawędzie tak samo jak drawSVGEdgeBanding
+  assert.deepEqual(
+    { ...ctx.getPlacedRectEdges({ rotated: true, edges: { l: true, r: false, t: true, b: false } }) },
+    { l: true, r: false, t: true, b: false },
+  );
+  assert.deepEqual(
+    { ...ctx.getPlacedRectEdges({ rotated: true, edges: { l: true, r: false, t: false, b: true } }) },
+    { l: false, r: true, t: true, b: false },
+  );
+
+  // Krawędź okleinowana (bandW = 10) odsuwa tekst wyraźnie poza pasek kreskowania
+  const fs = 16;
+  const banded = ctx.getEdgeLabelLayoutMetrics(300, 260, fs, {
+    bandW: 10,
+    edges: { l: true, r: false, t: true, b: false },
+  });
+  assert.ok(banded.offL - fs * 0.5 > 10, `offL=${banded.offL} nie zostawia odstępu od okleiny 10px`);
+  assert.ok(banded.offT - fs * 0.5 > 10, `offT=${banded.offT} nie zostawia odstępu od okleiny 10px`);
+  assert.ok(banded.offR < banded.offL, 'krawędź bez okleiny ma mniejszy offset niż z okleiną');
+
+  // Ciasna wysokość lub preferSinglePerAxis wyłącza duplikat na przeciwległej krawędzi
+  const tight = ctx.getEdgeLabelLayoutMetrics(220, 62, 16, {
+    bandW: 6,
+    edges: { l: false, r: false, t: true, b: true },
+  });
+  assert.equal(tight.canFitTwoHorizontal, false);
+  const singleAxis = ctx.getEdgeLabelLayoutMetrics(400, 400, 16, {
+    bandW: 6,
+    preferSinglePerAxis: true,
+  });
+  assert.equal(singleAxis.canFitTwoHorizontal, false);
+  assert.equal(singleAxis.canFitTwoVertical, false);
+});
+
+test('drawCompactPartLabel i drawRectLabels poprawnie obsługują małe (160×80, 310×90) i duże (460×590) formatki', () => {
+  const dom = createMockSvgDom();
+  const ctx = loadEngineSandbox({
+    document: dom.document,
+    svgScale: 0.62,
+    clamp: (v, lo, hi) => Math.max(lo, Math.min(hi, v)),
+    calculateFontSize: () => 14,
+    getPlacedRectDisplayDims: (r) => ({
+      w: r.rotated ? (r.origH || r.h) : (r.origW || r.w),
+      h: r.rotated ? (r.origW || r.w) : (r.origH || r.h),
+    }),
+  });
+  for (const fn of [
+    'getPlacedRectEdges',
+    'getEdgeLabelLayoutMetrics',
+    'getEdgeLabelInnerBox',
+    'getLongSideNameBox',
+    'fitSingleLineLabel',
+    'fitNameLabelInBox',
+    'drawCompactPartLabel',
+    'drawSVGDimensionsOnEdges',
+    'drawRectLabels',
+  ]) {
+    vm.runInContext(extractFunction(ENGINE_SOURCE, fn), ctx);
+  }
+
+  // Skrajnie mała formatka -> false (brak nakładania)
+  const microG = dom.document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  const drewMicro = ctx.drawCompactPartLabel(microG, { w: 40, h: 20, origW: 40, origH: 20 }, 0, 0, 8, 5, {});
+  assert.equal(drewMicro, false);
+  assert.equal(dom.texts(microG).length, 0);
+
+  // Wąska i wysoka formatka -> etykieta obrócona -90°
+  const tallG = dom.document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  const drewTall = ctx.drawCompactPartLabel(tallG, { w: 80, h: 310, origW: 80, origH: 310 }, 0, 0, 32, 140, {});
+  assert.equal(drewTall, true);
+  assert.ok(tallG.children[0].attrs.transform?.includes('rotate(-90)'));
+
+  // PDF scale (~0.62) dla 160×80 (99×50 px) -> pojedynczy wyśrodkowany podpis 160×80 (nie 4 etykiety krawędzi)
+  const small160G = dom.document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  ctx.drawRectLabels(
+    small160G,
+    { w: 160, h: 80, origW: 160, origH: 80, name: 'Wypełnienie 41', edges: { l: true } },
+    0, 0, 99, 50,
+    true, false, 0.62, { sheetW: 2440, sheetH: 1220 },
+  );
+  const t160 = dom.texts(small160G).map((t) => t.textContent);
+  assert.equal(t160[0], '160×80');
+  assert.ok(!t160.includes('160'), 'mała formatka 160×80 nie powinna mieć osobnych etykiet krawędzi');
+
+  // PDF scale (~0.62) dla 310×90 (192×56 px) -> pojedynczy wyśrodkowany podpis 310×90
+  const small310G = dom.document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  ctx.drawRectLabels(
+    small310G,
+    { w: 310, h: 90, origW: 310, origH: 90, name: 'Pion 27', edges: { l: true, r: true } },
+    0, 0, 192, 56,
+    true, false, 0.62, { sheetW: 2440, sheetH: 1220 },
+  );
+  const t310 = dom.texts(small310G).map((t) => t.textContent);
+  assert.equal(t310[0], '310×90');
+  assert.ok(!t310.includes('310'));
+
+  // Duża formatka 460×590 (285×366 px) z okleiną -> etykiety krawędzi odsunięte poza pasek bandW=6
+  const bigG = dom.document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  ctx.drawRectLabels(
+    bigG,
+    { w: 460, h: 590, origW: 460, origH: 590, name: 'Wypełnienie 49', edges: { l: true, r: true, t: true, b: true } },
+    0, 0, 285, 366,
+    true, false, 0.62, { sheetW: 2440, sheetH: 1220 },
+  );
+  const bigTexts = dom.texts(bigG);
+  assert.ok(bigTexts.some((t) => t.textContent === '460'));
+  assert.ok(bigTexts.some((t) => t.textContent === '590'));
+  assert.ok(bigTexts.some((t) => t.textContent === 'Wypełnienie 49'));
+
+  // Explicit bandW: 0 jest respektowane w drawSVGDimensionsOnEdges
+  const noBandG = dom.document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  ctx.drawSVGDimensionsOnEdges(
+    noBandG,
+    { w: 460, h: 590, origW: 460, origH: 590, edges: { l: true } },
+    0, 0, 285, 366,
+    true, { bandW: 0, edges: { l: true }, fontSize: 18 },
+  );
+  const withBandG = dom.document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  ctx.drawSVGDimensionsOnEdges(
+    withBandG,
+    { w: 460, h: 590, origW: 460, origH: 590, edges: { l: true } },
+    0, 0, 285, 366,
+    true, { bandW: 10, edges: { l: true }, fontSize: 18 },
+  );
+  const getTopY = (g) => Number(dom.texts(g).find((t) => t.textContent === '460').attrs.y);
+  const getLeftX = (g) => {
+    const grp = g.children.find((ch) => String(ch.attrs.transform || '').includes('rotate(-90)'));
+    const m = grp.attrs.transform.match(/translate\(([^,]+),/);
+    return Number(m[1]);
+  };
+  assert.ok(getLeftX(withBandG) > getLeftX(noBandG) + 5, 'bandW: 10 musi odsunąć etykietę bardziej niż bandW: 0');
+  assert.equal(getTopY(withBandG), getTopY(noBandG));
+});
+
+test('drawSheetSVG w trybie PDF/druku zapewnia margines dla wymiarów zewnętrznych płyty 2440×1220', () => {
+  const dom = createMockSvgDom();
+  const ctx = loadEngineSandbox({
+    document: dom.document,
+    svgScale: 1,
+    sheetGrainEnabled: false,
+    sheetGrainDirection: 'horizontal',
+    clamp: (v, lo, hi) => Math.max(lo, Math.min(hi, v)),
+    getColor: () => '#3b82f6',
+    calculateFontSize: () => 14,
+    getPlacedRectDisplayDims: (r) => ({
+      w: r.rotated ? (r.origH || r.h) : (r.origW || r.w),
+      h: r.rotated ? (r.origW || r.w) : (r.origH || r.h),
+    }),
+  });
+  for (const fn of [
+    'getPlacedRectEdges',
+    'getEdgeLabelLayoutMetrics',
+    'getEdgeLabelInnerBox',
+    'getLongSideNameBox',
+    'fitSingleLineLabel',
+    'fitNameLabelInBox',
+    'drawSVGEdgeBanding',
+    'drawCompactPartLabel',
+    'drawSVGDimensionsOnEdges',
+    'drawRectLabels',
+    'addWasteLabel',
+    'drawSheetSVG',
+  ]) {
+    vm.runInContext(extractFunction(ENGINE_SOURCE, fn), ctx);
+  }
+
+  const sheet = {
+    sheetW: 2440,
+    sheetH: 1220,
+    rects: [
+      { id: 'r1', x: 0, y: 0, w: 160, h: 80, origW: 160, origH: 80, name: 'Wypełnienie 41', edges: { l: true }, colorIndex: 0 },
+      { id: 'r2', x: 163, y: 0, w: 310, h: 90, origW: 310, origH: 90, name: 'Pion 27', edges: { l: true, r: true }, colorIndex: 1 },
+      { id: 'r3', x: 0, y: 120, w: 460, h: 590, origW: 460, origH: 590, name: 'Wypełnienie 49', edges: { l: true, r: true, t: true, b: true }, colorIndex: 2 },
+    ],
+    wastes: [{ x: 470, y: 120, w: 600, h: 500 }],
+  };
+
+  for (const isPrint of [false, true]) {
+    const svg = ctx.drawSheetSVG(sheet, 1600, 900, true, false, isPrint);
+    const texts = dom.texts(svg);
+    const hLabel = texts.find((t) => t.textContent === '1220 mm');
+    const wLabel = texts.find((t) => t.textContent === '2440 mm');
+    assert.ok(hLabel && wLabel, 'brakuje wymiarów zewnętrznych płyty');
+
+    const hx = Number(hLabel.attrs.x);
+    const hfs = Number(hLabel.attrs['font-size']);
+    assert.equal(hLabel.attrs['dominant-baseline'], 'middle');
+    assert.ok(hx - hfs * 0.5 >= 10, `isPrint=${isPrint}: etykieta 1220 mm za blisko lewej krawędzi (x=${hx}, fs=${hfs})`);
+
+    const wy = Number(wLabel.attrs.y);
+    const wfs = Number(wLabel.attrs['font-size']);
+    assert.equal(wLabel.attrs['dominant-baseline'], 'middle');
+    assert.ok(wy + wfs * 0.5 <= 900 - 8, `isPrint=${isPrint}: etykieta 2440 mm za blisko dolnej krawędzi (y=${wy}, fs=${wfs})`);
+
+    const all = texts.map((t) => t.textContent);
+    assert.ok(all.includes('160×80'), `isPrint=${isPrint}: mała formatka 160×80 powinna mieć podpis kompaktowy`);
+    assert.ok(all.includes('310×90'), `isPrint=${isPrint}: wąska formatka 310×90 powinna mieć podpis kompaktowy`);
+    assert.ok(all.includes('460') && all.includes('590'), `isPrint=${isPrint}: duża formatka 460×590 powinna mieć wymiary na krawędziach`);
+  }
+});
+
