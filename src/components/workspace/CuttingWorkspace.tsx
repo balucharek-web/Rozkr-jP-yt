@@ -4,7 +4,7 @@ import { attachSvgTouchBridge } from '../../engine/touchBridge';
 import type { OptimizationTarget } from '../../types/cutlist';
 import { EngineExtras } from './EngineExtras';
 
-type MobileWorkspaceTab = 'input' | 'preview' | 'cuts';
+type MobileWorkspaceTab = 'input' | 'preview';
 
 export interface CuttingWorkspaceProps {
   optimizationTarget: OptimizationTarget | string;
@@ -226,6 +226,7 @@ export function CuttingWorkspace({
 }: CuttingWorkspaceProps) {
   const mainSvgRef = useRef<SVGSVGElement | null>(null);
   const canvasContainerRef = useRef<HTMLDivElement | null>(null);
+  const previewCardRef = useRef<HTMLDivElement | null>(null);
   const [mobileTab, setMobileTab] = useState<MobileWorkspaceTab>('input');
   const [previewZoom, setPreviewZoom] = useState<number>(1);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
@@ -271,6 +272,31 @@ export function CuttingWorkspace({
       if (innerRaf) cancelAnimationFrame(innerRaf);
     };
   }, [mobileTab, isFullscreen]);
+
+  // On mobile, tapping a cut step scrolls the preview card smoothly into view if off-screen
+  // so the user immediately sees the highlighted cut line on the sheet.
+  useEffect(() => {
+    const cutListEl = document.getElementById('cutList');
+    if (!cutListEl) return;
+    const onCutClick = (e: MouseEvent) => {
+      if (window.innerWidth > 768) return;
+      const target = e.target as HTMLElement | null;
+      if (!target || !target.closest('.cut-step')) return;
+      const cardEl = previewCardRef.current;
+      const targetEl = canvasContainerRef.current || cardEl;
+      if (!cardEl || !targetEl) return;
+      const tabsEl = document.querySelector('.mobile-workspace-tabs') as HTMLElement | null;
+      const stickyBottom = tabsEl ? tabsEl.getBoundingClientRect().bottom + 8 : 8;
+      const rect = targetEl.getBoundingClientRect();
+      if (rect.top < stickyBottom || rect.bottom > window.innerHeight) {
+        const cardRect = cardEl.getBoundingClientRect();
+        const targetTop = Math.max(0, window.scrollY + cardRect.top - stickyBottom);
+        window.scrollTo({ top: targetTop, behavior: 'smooth' });
+      }
+    };
+    cutListEl.addEventListener('click', onCutClick);
+    return () => cutListEl.removeEventListener('click', onCutClick);
+  }, []);
 
   // Mirror engine DOM state (aspect ratio, busy button, skipped warning, cut list visibility)
   useEffect(() => {
@@ -390,13 +416,6 @@ export function CuttingWorkspace({
         >
           Rozkrój
           {hasSkippedWarning && <span className="mobile-ws-dot" aria-label="Uwaga: pominięte formatki" />}
-        </button>
-        <button
-          type="button"
-          className={`mobile-ws-tab${mobileTab === 'cuts' ? ' is-active' : ''}`}
-          onClick={() => setMobileTab('cuts')}
-        >
-          Lista cięć
         </button>
       </nav>
 
@@ -577,7 +596,10 @@ export function CuttingWorkspace({
       </div>
 
       <div className="panel-right">
-        <div className={`card panel-preview-card${isFullscreen ? ' is-preview-fullscreen' : ''}`}>
+        <div
+          ref={previewCardRef}
+          className={`card panel-preview-card${isFullscreen ? ' is-preview-fullscreen' : ''}`}
+        >
           <div className="card-header preview-card-header">
             <div className="preview-card-header-top">
               <span>Podgląd rozkroju</span>
@@ -813,7 +835,7 @@ export function CuttingWorkspace({
         </div>
       </div>
 
-      {mobileTab !== 'preview' && (
+      {mobileTab === 'input' && (
         <div className="mobile-calc-bar">
           <button
             type="button"
