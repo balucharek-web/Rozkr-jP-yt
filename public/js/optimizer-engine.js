@@ -8415,7 +8415,7 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
   const workshopSourceCompareThreshold = target === 'production' ? 0.010 : 0.014;
   const sharedBandSourceCompareThreshold = target === 'production' ? 0.010 : 0.014;
   const adjacentCutLineToleranceU = Math.max(EPSU, toU(2));
-  const workshopLookaheadTopCandidates = target === 'production' ? (carpenterFirst ? 9 : 6) : 4;
+  const workshopLookaheadTopCandidates = target === 'production' ? (carpenterFirst ? 6 : 5) : 4;
 
   const uwU = Math.max(0, toU(parseFloat(usableWasteMinW) || 0));
   const uhU = Math.max(0, toU(parseFloat(usableWasteMinH) || 0));
@@ -9883,9 +9883,10 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
 
       if (sizesByArea.length === 0) return { hist, sizes: [] };
 
+      const mediumProductionPool = target === 'production' && candidates.length > 20;
       const largeStripPool = candidates.length > 32;
       const hugeStripPool = candidates.length > 64;
-      sizesByArea = sizesByArea.slice(0, hugeStripPool ? 5 : (largeStripPool ? 6 : (target === 'production' ? (carpenterFirst ? 12 : 10) : 8)));
+      sizesByArea = sizesByArea.slice(0, hugeStripPool ? 5 : (largeStripPool ? 6 : (target === 'production' ? (carpenterFirst ? (mediumProductionPool ? 9 : 12) : 10) : 8)));
       const maxS = Math.max(...candidates.map(p => primarySizeOfU(p)));
       if (!sizesByArea.includes(maxS) && maxS <= availablePrimaryU + EPSU) sizesByArea.push(maxS);
 
@@ -9895,12 +9896,12 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
       // aby można było ułożyć 2-3 różne wysokości/szerokości w stosie w tej samej kolumnie.
       // Ograniczamy bazę kombinacji dla większych zleceń, aby uniknąć wybuchu O(m^3).
       if (!hugeStripPool) {
-        const comboBase = sizesByArea.slice(0, largeStripPool ? 4 : (target === 'production' ? (carpenterFirst ? 5 : 4) : 4));
+        const comboBase = sizesByArea.slice(0, largeStripPool ? 4 : (target === 'production' ? (carpenterFirst && !mediumProductionPool ? 5 : 4) : 4));
         for (let i = 0; i < comboBase.length; i++) {
           for (let j = i; j < comboBase.length; j++) {
             const s2 = comboBase[i] + comboBase[j] + kerfU;
             if (s2 <= availablePrimaryU + EPSU) sizesSet.add(Math.round(s2));
-            if (!largeStripPool) {
+            if (!largeStripPool && !mediumProductionPool) {
               for (let k = j; k < comboBase.length; k++) {
                 const s3 = comboBase[i] + comboBase[j] + comboBase[k] + 2 * kerfU;
                 if (s3 <= availablePrimaryU + EPSU) sizesSet.add(Math.round(s3));
@@ -9915,6 +9916,11 @@ function strict2StageStripPack(itemsToPlace, sw, sh, kerf, firstStage, maxSheets
         sizes = sizes.slice(0, 6);
       } else if (largeStripPool && sizes.length > 12) {
         sizes = sizes.slice(0, 12);
+      } else if (mediumProductionPool && sizes.length > 18) {
+        const baseSet = new Set(sizesByArea);
+        const preferred = sizes.filter(s => baseSet.has(s));
+        const combos = sizes.filter(s => !baseSet.has(s));
+        sizes = preferred.concat(combos.slice(0, Math.max(0, 18 - preferred.length))).sort((a, b) => b - a);
       }
 
       return { hist, sizes };
@@ -17631,22 +17637,27 @@ function runLpColumnGenerationMultiSheetPass(itemsToPlace, sheetTypes, kerf, tri
           const baseMetric = strategyMode === 'value'
             ? solved.totalValue
             : (solved.totalValue / Math.max(1, bandSizeMm + k));
-          let targetFactor = 1;
+          let tieBonus = 0;
           if (activeTarget === 'production') {
             const distinctInStrip = solved.selected.length;
             const totalInStrip = solved.selected.reduce((acc, s) => acc + s.count, 0);
-            // Lekki bonus dla jednorodnych pasów (mniej przestawień przykładnicy)
-            targetFactor = 1 + (totalInStrip > 1 ? ((totalInStrip - distinctInStrip) / totalInStrip) * 0.08 : 0);
+            tieBonus = totalInStrip > 1 ? ((totalInStrip - distinctInStrip) / totalInStrip) : 0;
           } else if (activeTarget === 'remnants') {
             const usedAlong = solved.selected.reduce((acc, s) => acc + s.count * (s.ref.chosen.sizeAlong + k), 0) - k;
             const leftoverAlong = Math.max(0, stripCapMm - usedAlong);
             const minRem = Math.min(Math.max(0, Number(usableWasteMinW) || 80), Math.max(0, Number(usableWasteMinH) || 300));
-            // Kara za wąski pasek resztkowy poniżej progu magazynowego
-            if (leftoverAlong > 5 && leftoverAlong < minRem) targetFactor = 0.96;
+            if (leftoverAlong > 5 && leftoverAlong < minRem) tieBonus = -1;
           }
-          const metric = baseMetric * targetFactor;
-          if (!bestStrip || metric > bestStrip.metric + 1e-7 || (Math.abs(metric - bestStrip.metric) <= 1e-7 && solved.totalValue > bestStrip.totalValue + 1e-7)) {
-            bestStrip = { bandSizeMm, selected: solved.selected, totalValue: solved.totalValue, metric };
+          // Nie zaburzaj kosztów zredukowanych Gilmore-Gomory (c_j - π·a_j): preferencje celu
+          // stosujemy wyłącznie jako kryterium rozstrzygające remisy (tie-breaker).
+          const metric = baseMetric;
+          if (
+            !bestStrip
+            || metric > bestStrip.metric + 1e-7
+            || (Math.abs(metric - bestStrip.metric) <= 1e-7 && tieBonus > bestStrip.tieBonus + 1e-7)
+            || (Math.abs(metric - bestStrip.metric) <= 1e-7 && Math.abs(tieBonus - bestStrip.tieBonus) <= 1e-7 && solved.totalValue > bestStrip.totalValue + 1e-7)
+          ) {
+            bestStrip = { bandSizeMm, selected: solved.selected, totalValue: solved.totalValue, metric, tieBonus };
           }
         }
         if (!bestStrip) break;
@@ -17760,7 +17771,7 @@ function runLpColumnGenerationMultiSheetPass(itemsToPlace, sheetTypes, kerf, tri
   for (const stInfo of distinctSheetTypes) {
     addColumn(pricePatternForSheetType(stInfo, areaPrices, 'horizontal'));
     addColumn(pricePatternForSheetType(stInfo, areaPrices, 'vertical'));
-    if (activeTarget === 'sheets') {
+    if (activeTarget === 'sheets' || activeTarget === 'production') {
       addColumn(pricePatternForSheetType(stInfo, scarcityPrices, 'horizontal'));
       addColumn(pricePatternForSheetType(stInfo, scarcityPrices, 'vertical'));
     }
@@ -17769,9 +17780,10 @@ function runLpColumnGenerationMultiSheetPass(itemsToPlace, sheetTypes, kerf, tri
   // === PĘTLA GILMORE–GOMORY LP (Two-Phase Simplex + pricing subproblem) ===
   const bDem = groups.map(g => g.demand);
   const bCap = distinctSheetTypes.map(t => t.stock);
+  const bCapElastic = bCap.map(c => Math.max(c * 4 + 10, 20));
   let lastLp = null;
   let lpTerminationReason = 'iteration-limit';
-  const maxCgIter = activeTarget === 'sheets' ? (solverContext && solverContext.hasGap ? 20 : 18) : 12;
+  const maxCgIter = activeTarget === 'sheets' ? (solverContext && solverContext.hasGap ? 20 : 18) : 14;
   const maxLpMs = (activeTarget === 'sheets' && solverContext && solverContext.hasGap) ? 3200 : 2200;
   const lpStartedAt = getSolverNowMs();
 
@@ -17785,12 +17797,24 @@ function runLpColumnGenerationMultiSheetPass(itemsToPlace, sheetTypes, kerf, tri
     const A_dem = Array.from({ length: mDem }, (_, gi) => columns.map(col => col.counts[gi]));
     const A_cap = Array.from({ length: distinctSheetTypes.length }, (_, ti) => columns.map(col => (col.sheetTypeIdx === ti ? 1 : 0)));
 
-    const lpSol = solveSimplexLP(cVec, A_dem, bDem, A_cap, bCap, { maxPivots: 1200 });
+    let lpSol = solveSimplexLP(cVec, A_dem, bDem, A_cap, bCap, { maxPivots: 1200 });
+    let usedElasticCap = false;
+    if ((!lpSol || !lpSol.feasible) && iter < 4) {
+      // Gdy początkowy zbiór kolumn nie wystarcza jeszcze przy ciasnym limicie magazynu (bCap),
+      // chwilowo poluzuj ograniczenie tylko po to, by wyznaczyć ceny dualne π i wygenerować gęstsze kolumny.
+      const elasticSol = solveSimplexLP(cVec, A_dem, bDem, A_cap, bCapElastic, { maxPivots: 1200 });
+      if (elasticSol && elasticSol.feasible) {
+        lpSol = elasticSol;
+        usedElasticCap = true;
+      }
+    }
     if (!lpSol || !lpSol.feasible) {
       lpTerminationReason = 'lp-infeasible-or-stopped';
       break;
     }
-    lastLp = lpSol;
+    if (!usedElasticCap) {
+      lastLp = lpSol;
+    }
 
     let addedAny = false;
     for (let ti = 0; ti < distinctSheetTypes.length; ti++) {
@@ -19860,8 +19884,9 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
   }
 
   const sheetsRefinementTarget = explicitDeepMode ? 10 : (profile.resolvedMode === 'fast' ? 4 : 6);
-  const wasteGreedyMaxMs = explicitDeepMode ? 55000 : (profile.resolvedMode === 'fast' ? 6500 : 16000);
-  const wasteGreedyDeadlineMs = Math.min(optimizationDeadlineMs, getSolverNowMs() + wasteGreedyMaxMs);
+  const targetGreedyMaxMs = explicitDeepMode ? 55000 : (profile.resolvedMode === 'fast' ? 6500 : 16000);
+  const targetGreedyDeadlineMs = Math.min(optimizationDeadlineMs, getSolverNowMs() + targetGreedyMaxMs);
+  const useBoundedTargetGreedy = wasteTarget || productionTarget;
   let optimalSheetHitCount = (sheetsTarget && lowerBounds.lowerBoundSheets > 0)
     ? evaluatedCandidates.filter(c => c && (c.skipped || 0) === 0 && (c.usedSheetsCount || 0) <= lowerBounds.lowerBoundSheets).length
     : 0;
@@ -19871,13 +19896,13 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
 
   for (const itemVariant of itemVariants) {
     if (provenOptimalEarlyStop) break;
-    if (wasteTarget && bestResult && isSolverTimeBudgetExpired(wasteGreedyDeadlineMs)) break;
+    if (useBoundedTargetGreedy && bestResult && isSolverTimeBudgetExpired(targetGreedyDeadlineMs)) break;
     if (bestResult && isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
       optimizationTimeBudgetReached = true;
       break;
     }
     for (const sheetVariant of sheetVariants) {
-      if (wasteTarget && bestResult && isSolverTimeBudgetExpired(wasteGreedyDeadlineMs)) break;
+      if (useBoundedTargetGreedy && bestResult && isSolverTimeBudgetExpired(targetGreedyDeadlineMs)) break;
       if (bestResult && isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
         optimizationTimeBudgetReached = true;
         break;
@@ -20006,10 +20031,10 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
       : (explicitDeepMode ? 3 : (profile.resolvedMode === 'fast' ? 1 : 2));
     const improvementCandidates = rankedCandidates.slice(0, Math.min(improvementCandidateLimit, rankedCandidates.length));
     const sheetsLocalMaxMs = explicitDeepMode ? 2800 : (profile.resolvedMode === 'fast' ? 900 : 1600);
-    const wasteLocalMaxMs = explicitDeepMode ? 12000 : (profile.resolvedMode === 'fast' ? 2200 : 5500);
+    const targetLocalMaxMs = explicitDeepMode ? 12000 : (profile.resolvedMode === 'fast' ? 2200 : 5500);
     const boundedLocalMaxMs = sheetsOptimalAlreadyProven
       ? sheetsLocalMaxMs
-      : (wasteTarget ? wasteLocalMaxMs : undefined);
+      : ((wasteTarget || productionTarget) ? targetLocalMaxMs : undefined);
     for (const baseCandidate of improvementCandidates) {
       if (bestResult && isSolverTimeBudgetExpired(optimizationDeadlineMs)) {
         optimizationTimeBudgetReached = true;
@@ -20088,14 +20113,14 @@ function optimizeForMultipleSheets(itemsToPlace, sheetTypes, kerf, options = {})
           ? (explicitDeepMode ? 10 : (profile.resolvedMode === 'fast' ? 4 : 6))
           : (hasSheetsGap
             ? (explicitDeepMode ? 22 : (profile.resolvedMode === 'fast' ? 10 : 16))
-            : (wasteTarget
+            : ((wasteTarget || productionTarget)
               ? (explicitDeepMode ? 24 : (profile.resolvedMode === 'fast' ? 10 : 16))
               : (explicitDeepMode ? 18 : (profile.resolvedMode === 'fast' ? 6 : 10))));
         const alnsMaxMs = sheetsOptimalAlreadyProven
           ? (explicitDeepMode ? 1500 : (profile.resolvedMode === 'fast' ? 450 : 900))
           : (hasSheetsGap
             ? (explicitDeepMode ? 5000 : (profile.resolvedMode === 'fast' ? 1400 : 2800))
-            : (wasteTarget
+            : ((wasteTarget || productionTarget)
               ? (explicitDeepMode ? 6000 : (profile.resolvedMode === 'fast' ? 1600 : 3200))
               : (explicitDeepMode ? 3000 : (profile.resolvedMode === 'fast' ? 700 : 1500))));
         const alnsImproved = runAlnsMultiSheetImprovement(bestResult, sortedItems, sortedSheets, kerf, {
