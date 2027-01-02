@@ -27,7 +27,6 @@ export interface EngineGlobalFunctions {
   __usableWasteMinW?: number;
   __usableWasteMinH?: number;
   __autoWorkshopThresholds?: boolean;
-  __solverCosts?: Record<string, unknown> | null;
   __optimizerEngineScriptPromise?: Promise<boolean>;
 }
 

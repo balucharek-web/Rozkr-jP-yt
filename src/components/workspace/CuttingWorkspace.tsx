@@ -177,12 +177,6 @@ const SummaryEngineReadoutsStatic = memo(
               —
             </span>
           </div>
-          <div className="summary-row" id="economicCostRow" style={{ display: 'none' }}>
-            <span className="text-muted">Szac. koszt:</span>
-            <span id="economicCostVal" className="font-semibold">
-              —
-            </span>
-          </div>
 
           <div
             id="skippedInfo"

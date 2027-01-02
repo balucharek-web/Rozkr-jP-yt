@@ -110,7 +110,6 @@ export interface CutlistEngineBridge {
   clearAll: () => void;
   calculate: (options?: Record<string, unknown>) => Promise<unknown> | unknown;
   setWorkshopThresholds?: (thresholds: { usableWasteMinW?: number; usableWasteMinH?: number; autoWorkshopThresholds?: boolean }) => void;
-  setSolverCosts?: (costs: { sheetPriceMode?: 'sheet' | 'm2'; sheetPrice?: number; cutPriceMode?: 'cut_m' | 'sheet'; cutPrice?: number; remnantValuePct?: number; sawHourlyRate?: number; currency?: string } | null) => void;
 }
 
 export interface JsPdfInstance {

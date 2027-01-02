@@ -3,44 +3,35 @@ import { EDGE_THICKNESS_OPTIONS, OPTIMIZATION_TARGET_OPTIONS } from '../../confi
 import { getEngineBridge } from '../../engine/optimizerBridge';
 import type { OptimizationTarget } from '../../types/cutlist';
 
-const LS_WORKSHOP_COSTS_KEY = 'krp_pro_workshop_costs_v1';
+const LS_REMNANT_THRESHOLDS_KEY = 'krp_pro_remnant_thresholds_v1';
 
-interface WorkshopCostSettings {
+interface RemnantThresholdSettings {
   minRemnantW: number;
   minRemnantH: number;
-  sheetPriceMode: 'sheet' | 'm2';
-  sheetPrice: number;
-  remnantValuePct: number;
-  cutPrice: number;
-  sawHourlyRate: number;
 }
 
-const DEFAULT_SETTINGS: WorkshopCostSettings = {
+const DEFAULT_THRESHOLDS: RemnantThresholdSettings = {
   minRemnantW: 80,
   minRemnantH: 300,
-  sheetPriceMode: 'sheet',
-  sheetPrice: 0,
-  remnantValuePct: 0,
-  cutPrice: 0,
-  sawHourlyRate: 0,
 };
 
-function loadSavedSettings(): WorkshopCostSettings {
+function loadSavedThresholds(): RemnantThresholdSettings {
   try {
-    const raw = window.localStorage.getItem(LS_WORKSHOP_COSTS_KEY);
-    if (!raw) return DEFAULT_SETTINGS;
-    const parsed = JSON.parse(raw) as Partial<WorkshopCostSettings>;
+    const raw = window.localStorage.getItem(LS_REMNANT_THRESHOLDS_KEY);
+    if (!raw) return DEFAULT_THRESHOLDS;
+    const parsed = JSON.parse(raw) as Partial<RemnantThresholdSettings>;
     return {
-      minRemnantW: Number.isFinite(Number(parsed.minRemnantW)) && Number(parsed.minRemnantW) > 0 ? Number(parsed.minRemnantW) : DEFAULT_SETTINGS.minRemnantW,
-      minRemnantH: Number.isFinite(Number(parsed.minRemnantH)) && Number(parsed.minRemnantH) > 0 ? Number(parsed.minRemnantH) : DEFAULT_SETTINGS.minRemnantH,
-      sheetPriceMode: parsed.sheetPriceMode === 'm2' ? 'm2' : 'sheet',
-      sheetPrice: Number.isFinite(Number(parsed.sheetPrice)) && Number(parsed.sheetPrice) >= 0 ? Number(parsed.sheetPrice) : 0,
-      remnantValuePct: Number.isFinite(Number(parsed.remnantValuePct)) ? Math.max(0, Math.min(100, Number(parsed.remnantValuePct))) : 0,
-      cutPrice: Number.isFinite(Number(parsed.cutPrice)) && Number(parsed.cutPrice) >= 0 ? Number(parsed.cutPrice) : 0,
-      sawHourlyRate: Number.isFinite(Number(parsed.sawHourlyRate)) && Number(parsed.sawHourlyRate) >= 0 ? Number(parsed.sawHourlyRate) : 0,
+      minRemnantW:
+        Number.isFinite(Number(parsed.minRemnantW)) && Number(parsed.minRemnantW) > 0
+          ? Number(parsed.minRemnantW)
+          : DEFAULT_THRESHOLDS.minRemnantW,
+      minRemnantH:
+        Number.isFinite(Number(parsed.minRemnantH)) && Number(parsed.minRemnantH) > 0
+          ? Number(parsed.minRemnantH)
+          : DEFAULT_THRESHOLDS.minRemnantH,
     };
   } catch {
-    return DEFAULT_SETTINGS;
+    return DEFAULT_THRESHOLDS;
   }
 }
 
@@ -60,66 +51,39 @@ export function EngineExtras({
   onChangeEdgeThickness,
 }: EngineExtrasProps) {
   const [panelOpen, setPanelOpen] = useState(false);
-  const [settings, setSettings] = useState<WorkshopCostSettings>(() => loadSavedSettings());
+  const [thresholds, setThresholds] = useState<RemnantThresholdSettings>(() => loadSavedThresholds());
 
-  // Sync remnant threshold and optional economic costs into window + engine bridge
+  // Sync minimum reusable remnant threshold into window + engine bridge
   useEffect(() => {
     try {
-      window.localStorage.setItem(LS_WORKSHOP_COSTS_KEY, JSON.stringify(settings));
+      window.localStorage.setItem(LS_REMNANT_THRESHOLDS_KEY, JSON.stringify(thresholds));
     } catch {
       // Ignore storage quota errors
     }
 
-    const thresholds = {
-      usableWasteMinW: Math.max(10, Number(settings.minRemnantW) || 80),
-      usableWasteMinH: Math.max(10, Number(settings.minRemnantH) || 300),
+    const payload = {
+      usableWasteMinW: Math.max(10, Number(thresholds.minRemnantW) || 80),
+      usableWasteMinH: Math.max(10, Number(thresholds.minRemnantH) || 300),
       autoWorkshopThresholds: true,
     };
 
-    const hasCosts =
-      settings.sheetPrice > 0 ||
-      settings.cutPrice > 0 ||
-      settings.remnantValuePct > 0 ||
-      settings.sawHourlyRate > 0;
-
-    const costsPayload = hasCosts
-      ? {
-          sheetPriceMode: settings.sheetPriceMode,
-          sheetPrice: Math.max(0, Number(settings.sheetPrice) || 0),
-          cutPriceMode: 'cut_m' as const,
-          cutPrice: Math.max(0, Number(settings.cutPrice) || 0),
-          remnantValuePct: Math.max(0, Math.min(100, Number(settings.remnantValuePct) || 0)),
-          sawHourlyRate: Math.max(0, Number(settings.sawHourlyRate) || 0),
-          currency: 'PLN',
-        }
-      : null;
-
-    window.__usableWasteMinW = thresholds.usableWasteMinW;
-    window.__usableWasteMinH = thresholds.usableWasteMinH;
+    window.__usableWasteMinW = payload.usableWasteMinW;
+    window.__usableWasteMinH = payload.usableWasteMinH;
     window.__autoWorkshopThresholds = true;
-    window.__solverCosts = costsPayload;
 
     const syncToBridge = () => {
       const bridge = getEngineBridge();
       if (!bridge) return;
-      bridge.setWorkshopThresholds?.(thresholds);
-      bridge.setSolverCosts?.(costsPayload);
+      bridge.setWorkshopThresholds?.(payload);
     };
     syncToBridge();
     const timer = window.setTimeout(syncToBridge, 350);
     return () => window.clearTimeout(timer);
-  }, [settings]);
+  }, [thresholds]);
 
-  const updateField = <K extends keyof WorkshopCostSettings>(key: K, value: WorkshopCostSettings[K]) => {
-    setSettings((prev) => ({ ...prev, [key]: value }));
-  };
-
-  const hasCustomActive =
-    settings.sheetPrice > 0 ||
-    settings.cutPrice > 0 ||
-    settings.sawHourlyRate > 0 ||
-    settings.minRemnantW !== DEFAULT_SETTINGS.minRemnantW ||
-    settings.minRemnantH !== DEFAULT_SETTINGS.minRemnantH;
+  const hasCustomThresholds =
+    thresholds.minRemnantW !== DEFAULT_THRESHOLDS.minRemnantW ||
+    thresholds.minRemnantH !== DEFAULT_THRESHOLDS.minRemnantH;
 
   return (
     <>
@@ -174,7 +138,11 @@ export function EngineExtras({
           aria-expanded={panelOpen}
           onClick={() => setPanelOpen((prev) => !prev)}
         >
-          <span>{hasCustomActive ? 'Resztki i koszty (aktywne)' : 'Próg resztek i koszty cięcia'}</span>
+          <span>
+            {hasCustomThresholds
+              ? `Próg resztki: ${thresholds.minRemnantW}×${thresholds.minRemnantH} mm`
+              : 'Próg resztek użytkowych'}
+          </span>
           <span aria-hidden="true">{panelOpen ? '−' : '+'}</span>
         </button>
 
@@ -187,8 +155,13 @@ export function EngineExtras({
                   type="number"
                   min="10"
                   step="10"
-                  value={settings.minRemnantW}
-                  onChange={(e) => updateField('minRemnantW', Math.max(10, Number(e.target.value) || 80))}
+                  value={thresholds.minRemnantW}
+                  onChange={(e) =>
+                    setThresholds((prev) => ({
+                      ...prev,
+                      minRemnantW: Math.max(10, Number(e.target.value) || 80),
+                    }))
+                  }
                 />
               </label>
               <label>
@@ -197,59 +170,13 @@ export function EngineExtras({
                   type="number"
                   min="10"
                   step="10"
-                  value={settings.minRemnantH}
-                  onChange={(e) => updateField('minRemnantH', Math.max(10, Number(e.target.value) || 300))}
-                />
-              </label>
-              <label>
-                Rozliczenie płyty
-                <select
-                  value={settings.sheetPriceMode}
-                  onChange={(e) => updateField('sheetPriceMode', e.target.value === 'm2' ? 'm2' : 'sheet')}
-                >
-                  <option value="sheet">Za płytę (PLN)</option>
-                  <option value="m2">Za m² (PLN)</option>
-                </select>
-              </label>
-              <label>
-                Cena płyty (PLN)
-                <input
-                  type="number"
-                  min="0"
-                  step="1"
-                  value={settings.sheetPrice}
-                  onChange={(e) => updateField('sheetPrice', Math.max(0, Number(e.target.value) || 0))}
-                />
-              </label>
-              <label>
-                Wartość resztki (% ceny)
-                <input
-                  type="number"
-                  min="0"
-                  max="100"
-                  step="5"
-                  value={settings.remnantValuePct}
-                  onChange={(e) => updateField('remnantValuePct', Math.max(0, Math.min(100, Number(e.target.value) || 0)))}
-                />
-              </label>
-              <label>
-                Stawka piły (PLN/godz.)
-                <input
-                  type="number"
-                  min="0"
-                  step="5"
-                  value={settings.sawHourlyRate}
-                  onChange={(e) => updateField('sawHourlyRate', Math.max(0, Number(e.target.value) || 0))}
-                />
-              </label>
-              <label>
-                Cena cięcia (PLN/mb)
-                <input
-                  type="number"
-                  min="0"
-                  step="0.5"
-                  value={settings.cutPrice}
-                  onChange={(e) => updateField('cutPrice', Math.max(0, Number(e.target.value) || 0))}
+                  value={thresholds.minRemnantH}
+                  onChange={(e) =>
+                    setThresholds((prev) => ({
+                      ...prev,
+                      minRemnantH: Math.max(10, Number(e.target.value) || 300),
+                    }))
+                  }
                 />
               </label>
             </div>
